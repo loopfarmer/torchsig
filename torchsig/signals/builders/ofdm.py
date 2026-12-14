@@ -8,6 +8,7 @@ import numpy as np
 
 from torchsig.signals.builder import BaseSignalGenerator
 from torchsig.signals.builders.constellation_maps import all_symbol_maps
+from torchsig.signals.phy_truth import should_include_phy_truth, symbol_indices_to_bits
 from torchsig.signals.signal_lists import TorchSigSignalLists
 from torchsig.signals.signal_types import Signal
 from torchsig.utils.dsp import (
@@ -48,7 +49,9 @@ def ofdm_modulator_baseband(
     oversampling_rate_nominal: int,
     rng: np.random.Generator | None = None,
     cyclic_prefix_len: int | None = None,
-) -> np.ndarray:
+    *,
+    return_phy_truth: bool = False,
+) -> np.ndarray | tuple[np.ndarray, dict[str, object]]:
     """Modulates OFDM signal at baseband.
 
     Args:
@@ -155,7 +158,24 @@ def ofdm_modulator_baseband(
         ofdm_signal = np.ravel(np.transpose(modulated_with_cp_grid))
 
     # Enforce proper length
-    return slice_tail_to_length(ofdm_signal, max_num_samples)
+    waveform = slice_tail_to_length(ofdm_signal, max_num_samples)
+    if not return_phy_truth:
+        return waveform
+
+    modulation_order = len(symbol_map)
+    phy_truth: dict[str, object] = {
+        "phy_symbol_indices": map_index_grid.astype(np.int64),
+        "phy_symbols": symbol_grid.astype(TorchSigComplexDataType),
+        "phy_bits": symbol_indices_to_bits(map_index_grid.reshape(-1), modulation_order),
+        "phy_modulation_order": int(modulation_order),
+        "phy_bits_per_symbol": int(np.ceil(np.log2(modulation_order))),
+        "phy_subcarrier_modulation": str(constellation_name),
+        "phy_num_subcarriers": int(num_subcarriers),
+        "phy_fft_size": int(ifft_size),
+        "phy_cp_length": int(cp_len),
+        "phy_num_ofdm_symbols": int(num_ofdm_symbols),
+    }
+    return waveform, phy_truth
 
 
 def ofdm_modulator(
@@ -166,7 +186,8 @@ def ofdm_modulator(
     *,
     rng: np.random.Generator | None = None,
     cyclic_prefix_len: int | None = None,
-) -> np.ndarray:
+    return_phy_truth: bool = False,
+) -> np.ndarray | tuple[np.ndarray, dict[str, object]]:
     """Modulator for OFDM signals.
 
     Args:
@@ -210,21 +231,25 @@ def ofdm_modulator(
     num_samples_baseband = int(np.ceil(num_samples / resample_rate_ideal))
 
     # Generate and resample signal
-    if cyclic_prefix_len is None:
-        ofdm_signal_baseband = ofdm_modulator_baseband(
+    baseband_kwargs: dict[str, object] = {
+        "max_num_samples": num_samples_baseband,
+        "oversampling_rate_nominal": oversampling_rate_baseband,
+        "rng": rng,
+    }
+    if cyclic_prefix_len is not None:
+        baseband_kwargs["cyclic_prefix_len"] = cyclic_prefix_len
+    if return_phy_truth:
+        ofdm_signal_baseband, phy_truth = ofdm_modulator_baseband(
             num_subcarriers,
-            max_num_samples=num_samples_baseband,
-            oversampling_rate_nominal=oversampling_rate_baseband,
-            rng=rng,
+            return_phy_truth=True,
+            **baseband_kwargs,
         )
     else:
         ofdm_signal_baseband = ofdm_modulator_baseband(
             num_subcarriers,
-            max_num_samples=num_samples_baseband,
-            oversampling_rate_nominal=oversampling_rate_baseband,
-            rng=rng,
-            cyclic_prefix_len=cyclic_prefix_len,
+            **baseband_kwargs,
         )
+        phy_truth = {}
 
     ofdm_signal_correct_bw = multistage_polyphase_resampler(ofdm_signal_baseband, resample_rate_ideal)
 
@@ -233,7 +258,13 @@ def ofdm_modulator(
         slice_head_tail_to_length(ofdm_signal_correct_bw, num_samples) if len(ofdm_signal_correct_bw) > num_samples else pad_head_tail_to_length(ofdm_signal_correct_bw, num_samples)
     )
 
-    return ofdm_signal_correct_bw.astype(TorchSigComplexDataType)
+    waveform = ofdm_signal_correct_bw.astype(TorchSigComplexDataType)
+    if not return_phy_truth:
+        return waveform
+
+    phy_truth["phy_subcarrier_spacing_hz"] = float(bandwidth / num_subcarriers)
+    phy_truth["phy_symbol_rate_hz"] = float(bandwidth / (num_subcarriers + int(phy_truth["phy_cp_length"])))
+    return waveform, phy_truth
 
 
 class OFDMSignalGenerator(BaseSignalGenerator):
@@ -295,6 +326,26 @@ class OFDMSignalGenerator(BaseSignalGenerator):
             cyclic_prefix_len = 0
 
         # Generate signal
+        if should_include_phy_truth(self):
+            signal_data, phy_truth = ofdm_modulator(
+                num_subcarriers,
+                bandwidth=bandwidth,
+                sample_rate=sample_rate,
+                num_samples=num_iq_samples_signal,
+                rng=self.random_generator,
+                cyclic_prefix_len=cyclic_prefix_len,
+                return_phy_truth=True,
+            )
+            return Signal(
+                data=signal_data,
+                center_freq=0,
+                bandwidth=bandwidth,
+                has_cyclic_prefix=has_cyclic_prefix,
+                cyclic_prefix_len=cyclic_prefix_len,
+                phy_cfo_hz=0.0,
+                **phy_truth,
+            )
+
         signal_data = ofdm_modulator(
             num_subcarriers,
             bandwidth=bandwidth,

@@ -9,6 +9,7 @@ import scipy.signal as sp
 
 from torchsig.signals.builder import BaseSignalGenerator
 from torchsig.signals.builders.constellation_maps import all_symbol_maps
+from torchsig.signals.phy_truth import should_include_phy_truth, symbol_indices_to_bits
 from torchsig.signals.signal_types import Signal
 from torchsig.utils.dsp import (
     TorchSigComplexDataType,
@@ -31,7 +32,8 @@ def constellation_modulator_baseband(
     oversampling_rate_nominal: int,
     alpha_rolloff: float | None = None,
     rng: np.random.Generator | None = None,
-) -> np.ndarray:
+    return_phy_truth: bool = False,
+) -> np.ndarray | tuple[np.ndarray, dict[str, object]]:
     """Modulates constellation based signals (QAM/PSK/ASK/OOK) at complex baseband.
 
     Args:
@@ -103,7 +105,22 @@ def constellation_modulator_baseband(
     elif len(constellation_signal_baseband) > max_num_samples:
         constellation_signal_baseband = slice_tail_to_length(constellation_signal_baseband, max_num_samples)
 
-    return constellation_signal_baseband.astype(TorchSigComplexDataType)
+    waveform = constellation_signal_baseband.astype(TorchSigComplexDataType)
+    if not return_phy_truth:
+        return waveform
+
+    modulation_order = len(symbol_map)
+    phy_truth: dict[str, object] = {
+        "phy_symbol_indices": map_index.astype(np.int64),
+        "phy_symbols": symbols.astype(TorchSigComplexDataType),
+        "phy_bits": symbol_indices_to_bits(map_index, modulation_order),
+        "phy_modulation_order": int(modulation_order),
+        "phy_bits_per_symbol": int(np.ceil(np.log2(modulation_order))),
+        "phy_samples_per_symbol_baseband": int(samples_per_symbol),
+        "phy_pulse_shape": pulse_shape_name,
+        "phy_alpha_rolloff": alpha_rolloff,
+    }
+    return waveform, phy_truth
 
 
 def constellation_modulator(
@@ -115,7 +132,8 @@ def constellation_modulator(
     num_samples: int,
     alpha_rolloff: float | None = None,
     rng: np.random.Generator | None = None,
-) -> np.ndarray:
+    return_phy_truth: bool = False,
+) -> np.ndarray | tuple[np.ndarray, dict[str, object]]:
     """Modulator for constellation-based signals (QAM/PSK/ASK/OOK).
 
     Args:
@@ -160,14 +178,26 @@ def constellation_modulator(
     num_samples_baseband = oversampling_rate_baseband if num_samples_baseband_init <= 0 else num_samples_baseband_init
 
     # Generate baseband signal
-    constellation_signal_baseband = constellation_modulator_baseband(
-        constellation_name,
-        pulse_shape_name,
-        max_num_samples=num_samples_baseband,
-        oversampling_rate_nominal=oversampling_rate_baseband,
-        alpha_rolloff=alpha_rolloff,
-        rng=rng,
-    )
+    if return_phy_truth:
+        constellation_signal_baseband, phy_truth = constellation_modulator_baseband(
+            constellation_name,
+            pulse_shape_name,
+            max_num_samples=num_samples_baseband,
+            oversampling_rate_nominal=oversampling_rate_baseband,
+            alpha_rolloff=alpha_rolloff,
+            rng=rng,
+            return_phy_truth=True,
+        )
+    else:
+        constellation_signal_baseband = constellation_modulator_baseband(
+            constellation_name,
+            pulse_shape_name,
+            max_num_samples=num_samples_baseband,
+            oversampling_rate_nominal=oversampling_rate_baseband,
+            alpha_rolloff=alpha_rolloff,
+            rng=rng,
+        )
+        phy_truth = {}
 
     # Apply resampling
     constellation_mod_correct_bw = multistage_polyphase_resampler(constellation_signal_baseband, resample_rate_ideal)
@@ -181,7 +211,13 @@ def constellation_modulator(
     if len(constellation_mod_signal) != num_samples:
         raise ValueError(f"constellation mod producing incorrect number of samples: {len(constellation_mod_signal)} but requested: {num_samples}")
 
-    return constellation_mod_signal.astype(TorchSigComplexDataType)
+    waveform = constellation_mod_signal.astype(TorchSigComplexDataType)
+    if not return_phy_truth:
+        return waveform
+
+    phy_truth["phy_samples_per_symbol"] = float(oversampling_rate_baseband * resample_rate_ideal)
+    phy_truth["phy_symbol_rate_hz"] = float(bandwidth)
+    return waveform, phy_truth
 
 
 class ConstellationSignalGenerator(BaseSignalGenerator):
@@ -280,15 +316,30 @@ class ConstellationSignalGenerator(BaseSignalGenerator):
                 raise ValueError("alpha_rolloff must be between 0 and 1")
 
         # Generate signal
-        signal_data = constellation_modulator(
-            constellation_name,
-            pulse_shape_name,
-            bandwidth=bandwidth,
-            sample_rate=sample_rate,
-            num_samples=num_iq_samples_signal,
-            alpha_rolloff=alpha_rolloff,
-            rng=self.random_generator,
-        )
+        include_phy_truth = should_include_phy_truth(self)
+        if include_phy_truth:
+            signal_data, phy_truth = constellation_modulator(
+                constellation_name,
+                pulse_shape_name,
+                bandwidth=bandwidth,
+                sample_rate=sample_rate,
+                num_samples=num_iq_samples_signal,
+                alpha_rolloff=alpha_rolloff,
+                rng=self.random_generator,
+                return_phy_truth=True,
+            )
+            extra_meta: dict[str, object] = {**phy_truth, "phy_cfo_hz": 0.0}
+        else:
+            signal_data = constellation_modulator(
+                constellation_name,
+                pulse_shape_name,
+                bandwidth=bandwidth,
+                sample_rate=sample_rate,
+                num_samples=num_iq_samples_signal,
+                alpha_rolloff=alpha_rolloff,
+                rng=self.random_generator,
+            )
+            extra_meta = {}
 
         return Signal(
             data=signal_data,
@@ -298,4 +349,5 @@ class ConstellationSignalGenerator(BaseSignalGenerator):
             alpha_rolloff=alpha_rolloff,
             pulse_shape_index=int(pulse_shape_name == "srrc"),
             alpha_rolloff_target=(float(alpha_rolloff) if alpha_rolloff is not None else 0.0),
+            **extra_meta,
         )
