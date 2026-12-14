@@ -42,7 +42,9 @@ if TYPE_CHECKING:
     from .registry import BackendSpec as BackendSpec
     from .registry import FileHandlerRegistry as FileHandlerRegistry
     from .registry import file_handler_registry as file_handler_registry
+    from .sigmf import SigMFBackgroundGenerator as SigMFBackgroundGenerator
     from .sigmf import SigMFReader as SigMFReader
+    from .sigmf import SigMFWriter as SigMFWriter
     from .structured_hdf5 import StructuredHDF5Reader as StructuredHDF5Reader
     from .structured_hdf5 import StructuredHDF5Writer as StructuredHDF5Writer
     from .structured_schema import StructuredField as StructuredField
@@ -88,7 +90,9 @@ _EXPORTS = {
     "BackendSpec": ("torchsig.utils.file_handlers.registry", "BackendSpec"),
     "FileHandlerRegistry": ("torchsig.utils.file_handlers.registry", "FileHandlerRegistry"),
     "file_handler_registry": ("torchsig.utils.file_handlers.registry", "file_handler_registry"),
+    "SigMFBackgroundGenerator": ("torchsig.utils.file_handlers.sigmf", "SigMFBackgroundGenerator"),
     "SigMFReader": ("torchsig.utils.file_handlers.sigmf", "SigMFReader"),
+    "SigMFWriter": ("torchsig.utils.file_handlers.sigmf", "SigMFWriter"),
     "StructuredHDF5Reader": ("torchsig.utils.file_handlers.structured_hdf5", "StructuredHDF5Reader"),
     "StructuredHDF5Writer": ("torchsig.utils.file_handlers.structured_hdf5", "StructuredHDF5Writer"),
     "StructuredField": ("torchsig.utils.file_handlers.structured_schema", "StructuredField"),
