@@ -29,6 +29,7 @@ from torchsig.geo.types import GeoPoint, GeoVelocity
 from torchsig.geo.utils.file_handler import GeoDatasetWriter
 from torchsig.signals.signal_types import Signal
 from torchsig.transforms.transforms import SignalTransform
+from torchsig.transforms.transmitter_profile import TransmitterProfile, TransmitterProfileTransform
 from torchsig.utils.abstractions import HierarchicalMetadataObject, MetadataAttributeError
 from torchsig.utils.data_loading import WorkerSeedingDataLoader
 from torchsig.utils.dsp import multistage_polyphase_resampler
@@ -159,6 +160,7 @@ class Transmitter(Seedable):
         position: PositionType,
         identifier: str,
         velocity: VelocityType | None = None,
+        profile: TransmitterProfile | None = None,
         **kwargs,
     ):
         """Initialize a Transmitter.
@@ -174,6 +176,8 @@ class Transmitter(Seedable):
                 - GeoVelocity: Constant velocity (east, north, up) in m/s
                 - Callable[[int], GeoVelocity]: Function that returns velocity for a given frame index
                 - None: Static transmitter (default: GeoVelocity(0, 0, 0))
+            profile: Optional persistent :class:`~torchsig.transforms.transmitter_profile.TransmitterProfile`
+                hardware fingerprint applied consistently across every generated frame.
             **kwargs: Additional arguments for Seedable base class
 
         Raises:
@@ -185,6 +189,8 @@ class Transmitter(Seedable):
         # Validate dataset type
         if not isinstance(dataset, TorchSigIterableDataset):
             raise TypeError(f"Transmitter dataset must be a TorchSigIterableDataset, got {type(dataset).__name__}")
+        if profile is not None and not isinstance(profile, TransmitterProfile):
+            raise TypeError(f"Transmitter profile must be a TransmitterProfile or None, got {type(profile).__name__}")
 
         # Validate position and velocity
         _validate_callable_or_instance(position, "Transmitter", "position", GeoPoint, allow_none=False)
@@ -194,6 +200,7 @@ class Transmitter(Seedable):
         self._position = position
         self._velocity = velocity
         self.identifier = identifier
+        self.profile = profile
 
         # Validate dataset has sample_rate declared
         if not hasattr(dataset, "sample_rate"):
@@ -269,6 +276,12 @@ class Transmitter(Seedable):
             signal = Signal(data=sample)
         else:
             signal = Signal(data=np.array(sample))
+
+        if self.profile is not None:
+            tx_transform = TransmitterProfileTransform(self.profile, record_profile_metadata=True)
+            tx_transform.seed(tx_seed)
+            signal = apply_transforms_to_signal(signal, [tx_transform])
+            signal["tx_profile"] = self.profile.to_metadata_dict()
 
         # Add transmitter identifier and current position/velocity metadata
         # These are transmitter-specific and belong on the transmitter's signal
