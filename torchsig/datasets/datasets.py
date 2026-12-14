@@ -14,6 +14,7 @@ from torch.utils.data import Dataset, IterableDataset, get_worker_info
 
 from torchsig.datasets.dataset_utils import frequency_shift_signal
 from torchsig.signals.builder import BaseSignalGenerator, ConcatSignalGenerator
+from torchsig.signals.phy_truth import should_include_phy_truth
 from torchsig.signals.signal_types import Signal
 from torchsig.transforms.metadata_transforms import GroupingLabel
 from torchsig.utils.abstractions import HierarchicalMetadataObject
@@ -944,6 +945,8 @@ class TorchSigIterableDataset(HierarchicalMetadataObject, IterableDataset):
             frequency_min=self["frequency_min"],
             frequency_max=self["frequency_max"],
         )
+        if "phy_cfo_hz" in signal.metadata or should_include_phy_truth(self):
+            signal["phy_cfo_hz"] = float(signal.center_freq)
         return signal
 
     @staticmethod
