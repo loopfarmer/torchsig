@@ -87,6 +87,16 @@ def load_config_from_yaml(path: Path) -> "TorchSigDatasetConfig":
     }
     if "signals" in cfg:
         config_kwargs["experiment_config"] = load_experiment_config({"signals": cfg["signals"]})
+    if "signal_generators" in cfg:
+        sg = cfg["signal_generators"]
+        _require(
+            sg == "all" or (isinstance(sg, list) and len(sg) > 0 and all(isinstance(name, str) and name for name in sg)),
+            "signal_generators must be 'all' or a non-empty list of strings",
+        )
+        config_kwargs["signal_generators"] = list(sg) if isinstance(sg, list) else sg
+    if "open_set" in cfg:
+        _require(isinstance(cfg["open_set"], dict), "open_set must be a dict")
+        config_kwargs["open_set_metadata"] = dict(cfg["open_set"])
     return TorchSigDatasetConfig(**config_kwargs)
 
 

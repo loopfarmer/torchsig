@@ -89,6 +89,8 @@ class TorchSigDatasetConfig:
     file_writer_kwargs: dict[str, Any] = field(default_factory=dict)
     target_labels: list[str | tuple[str, ...]] = field(default_factory=lambda: ["class_index"])  # default classification use case
     experiment_config: ExperimentConfig = field(default_factory=ExperimentConfig)
+    signal_generators: str | list[str] = "all"
+    open_set_metadata: dict[str, Any] = field(default_factory=dict)
 
 
 def _label_value(signal: Signal, target_label: str) -> tuple[bool, Any]:

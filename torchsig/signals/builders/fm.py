@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import numpy as np
 
 from torchsig.signals.builder import BaseSignalGenerator
+from torchsig.signals.builders.audio_baseband import resolve_baseband_message
 from torchsig.signals.signal_types import Signal
 from torchsig.utils.dsp import (
     TorchSigComplexDataType,
@@ -20,6 +23,8 @@ def fm_modulator(
     sample_rate: float,
     num_samples: int,
     rng: np.random.Generator | None = None,
+    *,
+    baseband_source: Any = None,
 ) -> np.ndarray:
     """Frequency Modulator (FM) signal generator.
 
@@ -71,8 +76,11 @@ def fm_modulator(
     fmax = fdev / mod_index
 
     # Generate and scale message signal
-    message = rng.normal(0, 1, num_samples)
-    message = message / np.sqrt(np.mean(np.abs(message) ** 2))  # Scale to unit power
+    if baseband_source is None:
+        message = rng.normal(0, 1, num_samples)
+        message = message / np.sqrt(np.mean(np.abs(message) ** 2))  # Scale to unit power
+    else:
+        message = resolve_baseband_message(baseband_source, num_samples, sample_rate, rng).astype(np.float64)
 
     # Design LPF to limit frequencies
     lpf = low_pass_iterative_design(cutoff=fmax, transition_bandwidth=fmax, sample_rate=sample_rate)
@@ -132,8 +140,15 @@ class FMSignalGenerator(BaseSignalGenerator):
             high=self["signal_duration_in_samples_max"] + 1,
         )
         bandwidth = self.random_generator.integers(low=self["bandwidth_min"], high=self["bandwidth_max"] + 1)
+        try:
+            baseband_source = self["baseband_source"]
+        except (AttributeError, KeyError):
+            baseband_source = None
 
         # Generate signal
-        signal_data = fm_modulator(bandwidth, sample_rate, num_iq_samples_signal, self.random_generator)
+        if baseband_source is not None:
+            signal_data = fm_modulator(bandwidth, sample_rate, num_iq_samples_signal, self.random_generator, baseband_source=baseband_source)
+        else:
+            signal_data = fm_modulator(bandwidth, sample_rate, num_iq_samples_signal, self.random_generator)
 
         return Signal(data=signal_data, center_freq=0, bandwidth=bandwidth)
