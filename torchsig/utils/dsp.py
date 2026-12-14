@@ -12,7 +12,6 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 import torch
-import torchaudio
 from scipy import signal as sp
 
 # data types to be used internally within torchsig
@@ -1398,21 +1397,20 @@ def compute_spectrogram(iq_samples: np.ndarray, fft_size: int, fft_stride: int, 
         zero_padding = np.zeros(fft_size - samples.size, dtype=TorchSigComplexDataType)
         samples = np.concatenate((samples, zero_padding))
 
-    # get reference to spectrogram function
-    spectrogram_function = torchaudio.transforms.Spectrogram(
-        n_fft=fft_size,
-        window_fn=torch.blackman_window,  # preference dynamic range over resolution
-        win_length=fft_size,
-        hop_length=fft_stride,
-        center=False,
-        onesided=False,  # complex
-        power=2,  # power
-    )
-
     # compute the spectrogram (STFT) in linear units
     # linear power, shape (fft_size, num_frames), raw FFT bin order:
     # DC first, ascending positive bins, then negative bins wrapped to the end
-    spectrogram_linear = spectrogram_function(torch.from_numpy(samples))
+    window = torch.blackman_window(fft_size, dtype=torch.float32)
+    spectrogram_linear = torch.stft(
+        torch.from_numpy(samples),
+        n_fft=fft_size,
+        hop_length=fft_stride,
+        win_length=fft_size,
+        window=window,
+        center=False,
+        onesided=False,  # complex
+        return_complex=True,
+    ).abs().pow(2)
 
     # unwrap frequency to ascending order, -fs/2 ... +fs/2 - fs/fft_size
     spectrogram_linear = torch.fft.fftshift(spectrogram_linear, dim=0)

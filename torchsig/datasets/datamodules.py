@@ -14,8 +14,26 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
-import pytorch_lightning as pl
 import torch
+
+try:
+    import pytorch_lightning as pl
+
+    _LIGHTNING_DATAMODULE_BASE: type = pl.LightningDataModule
+except ImportError:
+    pl = None  # type: ignore[assignment]
+
+    class _MissingLightningDataModule:
+        """Fallback base when the ``lightning`` optional extra is not installed."""
+
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            _ = (args, kwargs)
+            raise ImportError(
+                "lightning is required for TorchSigDataModule and SplitTorchSigDataModule; "
+                "install with `pip install torchsig[train]`"
+            )
+
+    _LIGHTNING_DATAMODULE_BASE = _MissingLightningDataModule
 from torch import Generator
 from torch.utils.data import DataLoader, Dataset, Subset, get_worker_info, random_split
 from torch.utils.data._utils.collate import default_collate
@@ -436,7 +454,7 @@ def _seed_worker(worker_id: int) -> None:
     random.seed(worker_seed)
 
 
-class TorchSigDataModule(_StructuredMaterializationMixin, pl.LightningDataModule):
+class TorchSigDataModule(_StructuredMaterializationMixin, _LIGHTNING_DATAMODULE_BASE):
     """PyTorch Lightning DataModule for creating and loading TorchSig datasets.
 
     This DataModule handles:
@@ -865,7 +883,7 @@ class TorchSigDataModule(_StructuredMaterializationMixin, pl.LightningDataModule
         return self._build_dataloader(self.test, shuffle=False)
 
 
-class SplitTorchSigDataModule(_StructuredMaterializationMixin, pl.LightningDataModule):
+class SplitTorchSigDataModule(_StructuredMaterializationMixin, _LIGHTNING_DATAMODULE_BASE):
     """Lightning DataModule for independently generated TorchSig data splits.
 
     This DataModule creates separate static training, validation, and test
