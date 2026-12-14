@@ -25,23 +25,43 @@ classifiers = [
 dependencies = [
     # Core Libraries
     "torch",
-    "torchaudio",
-    "lightning",
     "tqdm",
     "numpy>=2",
     "scipy",
     "h5py",
-    "matplotlib",
     "PyYAML",
-    "opencv-python-headless",
     "numba>=0.60",
     "soundfile",
 ]
 
 # === OPTIONAL DEVELOPMENT DEPENDENCIES (What developers need) ===
 [project.optional-dependencies]
+train = [
+    "lightning",
+]
+
+viz = [
+    "matplotlib",
+]
+
+image = [
+    "opencv-python-headless",
+]
+
+audio = [
+    "torchaudio",
+]
+
+sigmf = [
+    "sigmf",
+]
+
+all = [
+    "torchsig[train,viz,image,sigmf]",
+]
+
 dev = [
-    "torchsig[docs]",
+    "torchsig[all,docs]",
     # Testing & Linting
     "pytest",
     "pylint",

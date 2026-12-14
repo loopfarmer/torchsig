@@ -12,9 +12,16 @@ from collections import Counter
 from math import ceil
 from typing import TYPE_CHECKING
 
-import matplotlib.pyplot as plt
 import numpy as np
 from tqdm import tqdm
+
+
+def _import_pyplot():
+    try:
+        import matplotlib.pyplot as plt  # noqa: PLC0415
+    except ImportError as exc:
+        raise ImportError("matplotlib is required for plotting; install with `pip install torchsig[viz]`") from exc
+    return plt
 
 if TYPE_CHECKING:
     from torchsig.datasets.datasets import StaticTorchSigDataset
@@ -165,6 +172,7 @@ class DatasetSummary:
         Returns:
             The matplotlib ``(fig, axes)`` tuple.
         """
+        plt = _import_pyplot()
         if metrics is None:
             metrics = ["class", *self.histograms]
 
@@ -229,6 +237,7 @@ def summarize_dataset(
     Returns:
         The ``DatasetSummary`` instance.
     """
+    plt = _import_pyplot()
     summary = DatasetSummary(root, n_bins=n_bins)
     fig, _ = summary.plot(save_path=save_path)
     plt.close(fig)
