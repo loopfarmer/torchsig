@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import numpy as np
 
 from torchsig.signals.builder import BaseSignalGenerator
+from torchsig.signals.builders.audio_baseband import resolve_baseband_message
 from torchsig.signals.signal_types import Signal
 from torchsig.utils.dsp import (
     TorchSigComplexDataType,
@@ -23,6 +26,8 @@ def am_modulator(
     sample_rate: float,
     num_samples: int,
     rng: np.random.Generator | None = None,
+    *,
+    baseband_source: Any = None,
 ) -> np.ndarray:
     """Amplitude Modulator (AM) signal generator.
 
@@ -64,9 +69,12 @@ def am_modulator(
     # Determine number of samples for modulation
     num_samples_mod = 2 * num_samples if "lsb" in am_mode or "usb" in am_mode else num_samples
 
-    # Generate random message signal
-    message = rng.normal(0, 1, num_samples_mod).astype(TorchSigComplexDataType)
-    message = message / np.sqrt(np.mean(np.abs(message) ** 2))  # Scale to unit power
+    # Generate or resolve message signal
+    if baseband_source is None:
+        message = rng.normal(0, 1, num_samples_mod).astype(TorchSigComplexDataType)
+        message = message / np.sqrt(np.mean(np.abs(message) ** 2))  # Scale to unit power
+    else:
+        message = resolve_baseband_message(baseband_source, num_samples_mod, sample_rate, rng).astype(TorchSigComplexDataType)
 
     # Design bandwidth-limiting filter
     cutoff = bandwidth / 2
@@ -152,14 +160,28 @@ class AMSignalGenerator(BaseSignalGenerator):
         )
         bandwidth = self.random_generator.integers(low=self["bandwidth_min"], high=self["bandwidth_max"] + 1)
         am_mode = self["am_mode"]
+        try:
+            baseband_source = self["baseband_source"]
+        except (AttributeError, KeyError):
+            baseband_source = None
 
         # Generate signal
-        signal_data = am_modulator(
-            am_mode,
-            bandwidth,
-            sample_rate,
-            num_iq_samples_signal,
-            self.random_generator,
-        )
+        if baseband_source is not None:
+            signal_data = am_modulator(
+                am_mode,
+                bandwidth,
+                sample_rate,
+                num_iq_samples_signal,
+                self.random_generator,
+                baseband_source=baseband_source,
+            )
+        else:
+            signal_data = am_modulator(
+                am_mode,
+                bandwidth,
+                sample_rate,
+                num_iq_samples_signal,
+                self.random_generator,
+            )
 
         return Signal(data=signal_data, center_freq=0, bandwidth=bandwidth)

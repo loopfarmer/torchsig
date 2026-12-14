@@ -626,7 +626,7 @@ class TorchSigDataModule(_StructuredMaterializationMixin, pl.LightningDataModule
         shuffle: bool = True,
         collate_fn: Callable | None = None,
         target_labels: list[str] | None = None,
-        signal_generators: str | list = "all",
+        signal_generators: str | list | None = None,
         sampling_grouping: GroupingLabel | str | Path | Mapping[str, Any] | None = None,
         metadata_transforms: Sequence[MetadataTransform | str | Path | Mapping[str, Any]] | None = None,
         **kwargs,
@@ -693,6 +693,8 @@ class TorchSigDataModule(_StructuredMaterializationMixin, pl.LightningDataModule
         elif cfg.output_representation == "iq":
             additional_transforms.append(ComplexTo2D())
 
+        resolved_signal_generators = getattr(cfg, "signal_generators", "all") if signal_generators is None else signal_generators
+
         return cls(
             root=root,
             metadata=dataset_metadata,
@@ -712,7 +714,7 @@ class TorchSigDataModule(_StructuredMaterializationMixin, pl.LightningDataModule
             transforms=additional_transforms,
             metadata_transforms=metadata_transforms,
             target_labels=target_labels or None,
-            signal_generators=signal_generators,
+            signal_generators=resolved_signal_generators,
             sampling_grouping=sampling_grouping,
             seed=cfg.seed,
             experiment_config=cfg.experiment_config,
