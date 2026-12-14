@@ -7,11 +7,18 @@ from typing import TYPE_CHECKING, Any
 from torchsig._lazy import lazy_dir, lazy_getattr
 
 if TYPE_CHECKING:
+    from . import cochannel as cochannel
     from . import datamodules as datamodules
     from . import dataset_utils as dataset_utils
     from . import datasets as datasets
     from . import split_manifest as split_manifest
     from . import structured as structured
+    from .cochannel import OVERLAP_REGIME_NAMES as OVERLAP_REGIME_NAMES
+    from .cochannel import OVERLAP_REGIMES as OVERLAP_REGIMES
+    from .cochannel import CoChannelStemDataset as CoChannelStemDataset
+    from .cochannel import classify_overlap_regime as classify_overlap_regime
+    from .cochannel import compute_pairwise_sir_db as compute_pairwise_sir_db
+    from .cochannel import extract_cochannel_stems as extract_cochannel_stems
     from .datamodules import TorchSigDataModule as TorchSigDataModule
     from .datasets import SafeTorchSigIterableDataset as SafeTorchSigIterableDataset
     from .datasets import TorchSigIterableDataset as TorchSigIterableDataset
@@ -26,11 +33,18 @@ if TYPE_CHECKING:
     from .structured import materialize_structured_dataset as materialize_structured_dataset
 
 _EXPORTS = {
+    "cochannel": ("torchsig.datasets.cochannel", None),
     "datamodules": ("torchsig.datasets.datamodules", None),
     "dataset_utils": ("torchsig.datasets.dataset_utils", None),
     "datasets": ("torchsig.datasets.datasets", None),
     "split_manifest": ("torchsig.datasets.split_manifest", None),
     "structured": ("torchsig.datasets.structured", None),
+    "OVERLAP_REGIMES": ("torchsig.datasets.cochannel", "OVERLAP_REGIMES"),
+    "OVERLAP_REGIME_NAMES": ("torchsig.datasets.cochannel", "OVERLAP_REGIME_NAMES"),
+    "CoChannelStemDataset": ("torchsig.datasets.cochannel", "CoChannelStemDataset"),
+    "classify_overlap_regime": ("torchsig.datasets.cochannel", "classify_overlap_regime"),
+    "compute_pairwise_sir_db": ("torchsig.datasets.cochannel", "compute_pairwise_sir_db"),
+    "extract_cochannel_stems": ("torchsig.datasets.cochannel", "extract_cochannel_stems"),
     "SafeTorchSigIterableDataset": ("torchsig.datasets.datasets", "SafeTorchSigIterableDataset"),
     "TorchSigDataModule": ("torchsig.datasets.datamodules", "TorchSigDataModule"),
     "TorchSigIterableDataset": ("torchsig.datasets.datasets", "TorchSigIterableDataset"),
