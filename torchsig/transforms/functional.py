@@ -6,7 +6,6 @@ from copy import copy
 from enum import Enum
 from typing import Final, Literal
 
-import cv2
 import numpy as np
 import numpy.typing as npt
 from scipy import signal as sp
@@ -1756,15 +1755,23 @@ def spectrogram_image(data: np.ndarray, fft_size: int, fft_stride: int, black_ho
     # compute the spectrogram in dB
     spectrogram_db = spectrogram(data, fft_size=fft_size, fft_stride=fft_stride)
 
-    # convert to grey-scale image
-    img = np.zeros((spectrogram_db.shape[0], spectrogram_db.shape[1], 3), dtype=np.float32)
-    img = cv2.normalize(spectrogram_db, img, 0, 255, cv2.NORM_MINMAX)
-    img = cv2.cvtColor(img.astype(np.uint8), cv2.COLOR_GRAY2BGR)
-
-    if black_hot:
-        img = cv2.bitwise_not(img, img)
-
-    return img
+    try:
+        import cv2  # noqa: PLC0415
+    except ImportError:
+        smin = float(np.min(spectrogram_db))
+        smax = float(np.max(spectrogram_db))
+        scaled = ((spectrogram_db.astype(np.float32) - np.float32(smin)) * np.float32(255.0 / (smax - smin))).astype(np.uint8) if smax > smin else np.zeros(spectrogram_db.shape, dtype=np.uint8)
+        img_u8 = np.repeat(scaled[..., None], 3, axis=2)
+        if black_hot:
+            img_u8 = (255 - img_u8).astype(np.uint8)
+        return img_u8
+    else:
+        img = np.zeros((spectrogram_db.shape[0], spectrogram_db.shape[1], 3), dtype=np.float32)
+        img = cv2.normalize(spectrogram_db, img, 0, 255, cv2.NORM_MINMAX)
+        img = cv2.cvtColor(img.astype(np.uint8), cv2.COLOR_GRAY2BGR)
+        if black_hot:
+            img = cv2.bitwise_not(img, img)
+        return img
 
 
 def spurs(
