@@ -398,3 +398,19 @@ def test_sigmf_writer_dataset_creator_static_dataset_round_trip(tmp_path):
         assert sig.data.shape == (256,)
         assert len(sig.component_signals) == 1
         assert sig.component_signals[0].class_name in {"bpsk", "qpsk"}
+
+
+def test_sigmf_preserves_sparse_class_indices(tmp_path):
+    signals = [Signal(data=np.ones(128, np.complex64), class_name=name, class_index=idx) for name, idx in [("qpsk", 7), ("bpsk", 3)]]
+    with SigMFWriter(tmp_path, sample_rate=2e6) as writer:
+        writer.write(0, signals)
+    reader = SigMFReader(tmp_path)
+    assert [reader.read(i).component_signals[0].class_index for i in range(2)] == [7, 3]
+
+
+def test_sigmf_rejects_mixed_rates_before_writing(tmp_path):
+    signals = [Signal(data=np.ones(128, np.complex64), sample_rate=rate) for rate in (2e6, 1e6)]
+    with SigMFWriter(tmp_path) as writer:
+        with pytest.raises(ValueError, match="single sample rate"):
+            writer.write(0, signals)
+        assert not list(tmp_path.glob("*.sigmf-*"))
