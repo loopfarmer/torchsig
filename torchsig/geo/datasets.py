@@ -514,6 +514,11 @@ class TorchSigGeoDataset(HierarchicalMetadataObject, IterableDataset):
         transforms: list[Transform | callable] | None = None,
         target_labels: list | None = None,
         sample_rate: float | None = None,
+        channel_provider: Any | None = None,
+        receiver_chain: Any | None = None,
+        scene_manifest: Any | None = None,
+        carrier_freq_hz: float | None = None,
+        emitter_power_dbm: float = 0.0,
         **kwargs,
     ):
         """Initialize a TorchSigGeoDataset.
@@ -621,6 +626,16 @@ class TorchSigGeoDataset(HierarchicalMetadataObject, IterableDataset):
             tx.add_parent(self)
         for rx in self.receivers:
             rx.add_parent(self)
+
+        # Opt-in physical channel provider & receiver chain (legacy path remains untouched when None)
+        self.channel_provider = channel_provider
+        self.receiver_chain = receiver_chain
+        self.scene_manifest = scene_manifest
+        self.carrier_freq_hz = None if carrier_freq_hz is None else float(carrier_freq_hz)
+        self.emitter_power_dbm = float(emitter_power_dbm)
+        self._frame_tx_cache: tuple[int, dict[str, Signal]] | None = None
+        if self.channel_provider is not None or self.receiver_chain is not None:
+            self._validate_physical_effect_ownership()
 
     def _create_topology(self, connections: dict[str, list[str]] | None = None) -> dict:
         """Create topology for transmitter->receiver connections.
@@ -763,7 +778,159 @@ class TorchSigGeoDataset(HierarchicalMetadataObject, IterableDataset):
         map_signal_tree(signal, _update_sample_rate_node, max_depth=MAX_SIGNAL_TREE_DEPTH)
         return signal
 
+    def _validate_physical_effect_ownership(self) -> None:
+        """Enforce single effect ownership between physical providers and legacy transforms."""
+        from torchsig.geo.transforms import DopplerShift, LineOfSight, PathDelay, PathLoss  # noqa: PLC0415
+        from torchsig.sessions.ledger import EffectKind, EffectLedger  # noqa: PLC0415
+
+        ledger = EffectLedger()
+        if self.channel_provider is not None:
+            self.channel_provider.register_effects(ledger)
+        if self.receiver_chain is not None:
+            self.receiver_chain.register_effects(ledger)
+
+        legacy_channel_list = list(self.channel_transforms)
+        for path_list in self.per_path_transforms.values():
+            legacy_channel_list.extend(path_list)
+
+        for tr in legacy_channel_list:
+            name = type(tr).__name__
+            if isinstance(tr, PathLoss):
+                ledger.claim(EffectKind.PATH_LOSS, owner=name, stage="legacy_geo_transform")
+            elif isinstance(tr, PathDelay):
+                ledger.claim(EffectKind.PROPAGATION_DELAY, owner=name, stage="legacy_geo_transform")
+            elif isinstance(tr, DopplerShift):
+                ledger.claim(EffectKind.DOPPLER, owner=name, stage="legacy_geo_transform")
+            elif isinstance(tr, LineOfSight):
+                ledger.claim(EffectKind.MULTIPATH, owner=name, stage="legacy_geo_transform")
+            elif name in {"Fading", "Shadowing"}:
+                ledger.claim(EffectKind.MULTIPATH, owner=name, stage="legacy_transform")
+
+        rx_effect_map = {
+            "AWGN": EffectKind.RX_NOISE,
+            "AdditiveNoise": EffectKind.RX_NOISE,
+            "TimeVaryingNoise": EffectKind.RX_NOISE,
+            "NonlinearAmplifier": EffectKind.RX_NONLINEARITY,
+            "DigitalAGC": EffectKind.RX_AGC,
+            "Quantize": EffectKind.RX_ADC,
+            "CarrierFrequencyDrift": EffectKind.RX_CFO,
+            "CarrierPhaseNoise": EffectKind.RX_CFO,
+        }
+        for rx in self.receivers:
+            for tr in rx.receiver_transforms:
+                kind = rx_effect_map.get(type(tr).__name__)
+                if kind is not None:
+                    ledger.claim(kind, owner=f"{rx.identifier}:{type(tr).__name__}", stage="legacy_rx_transform")
+
+    def _get_cached_tx_signal(self, tx: Transmitter, frame_index: int) -> Signal:
+        """Render each transmitter once per ``frame_index`` and share across receivers."""
+        if self._frame_tx_cache is None or self._frame_tx_cache[0] != frame_index:
+            self._frame_tx_cache = (frame_index, {})
+        cache = self._frame_tx_cache[1]
+        if tx.identifier not in cache:
+            cache[tx.identifier] = tx.generate_signal(frame_index)
+        sig = cache[tx.identifier]
+        # Return shallow copy of metadata/data so per-receiver path transforms never mutate cached TX buffer
+        comps = [Signal(data=c.data.copy(), metadata=dict(c.get_full_metadata())) for c in sig.component_signals]
+        return Signal(data=sig.data.copy(), component_signals=comps, **sig.get_full_metadata())
+
+    def _generate_physical_receiver_signal(self, receiver: Receiver, frame_index: int) -> Signal:
+        """Render one receiver window using physical ChannelProvider and/or shared ReceiverChain."""
+        from torchsig.geo.channels.base import EndpointPose, SceneManifest  # noqa: PLC0415
+        from torchsig.geo.channels.renderer import ChannelRenderer  # noqa: PLC0415
+        from torchsig.geo.utils.coordinate_system import lla_to_enu  # noqa: PLC0415
+        from torchsig.receivers.power import dbm_to_watts, scale_iq_to_power_watts  # noqa: PLC0415
+
+        rx_pos = receiver.get_position(frame_index)
+        rx_vel = receiver.get_velocity(frame_index)
+        scene = self.scene_manifest or SceneManifest(
+            scene_id="geo_default",
+            origin_lla=(rx_pos.lat, rx_pos.lon, rx_pos.alt),
+            vertical_datum="wgs84_ellipsoid",
+        )
+        o_lat, o_lon, o_alt = scene.origin_lla
+        rx_enu = lla_to_enu(rx_pos.lat, rx_pos.lon, rx_pos.alt, o_lat, o_lon, o_alt)
+        rx_pose = EndpointPose(receiver.identifier, rx_enu, rx_vel.to_tuple())
+
+        connected_txs = [tx for tx in self.transmitters if (tx.identifier, receiver.identifier) in self.topology]
+        tx_poses: list[EndpointPose] = []
+        tx_signals: list[Signal] = []
+        target_rate = float(self.receiver_chain.frontend_rate) if self.receiver_chain is not None else float(receiver.sample_rate)
+
+        for tx in connected_txs:
+            tx_sig = self._get_cached_tx_signal(tx, frame_index)
+            if float(tx.sample_rate) != target_rate:
+                tx_sig = self._resample_signal(tx_sig, target_rate)
+            tx_pos = tx.get_position(frame_index)
+            tx_vel = tx.get_velocity(frame_index)
+            tx_poses.append(EndpointPose(tx.identifier, lla_to_enu(tx_pos.lat, tx_pos.lon, tx_pos.alt, o_lat, o_lon, o_alt), tx_vel.to_tuple()))
+            tx_signals.append(tx_sig)
+
+        target_len = max((len(s.data) for s in tx_signals), default=1)
+        carrier_hz = self.carrier_freq_hz
+        if carrier_hz is None:
+            for s in tx_signals:
+                if "center_freq" in s.keys() and float(s["center_freq"]) > 0.0:  # noqa: SIM118
+                    carrier_hz = float(s["center_freq"])
+                    break
+            if carrier_hz is None:
+                carrier_hz = 2.4e9
+
+        path_table = (
+            self.channel_provider.solve(scene, tx_poses, [rx_pose], carrier_hz=carrier_hz, epoch_s=float(frame_index))
+            if (self.channel_provider is not None and tx_poses)
+            else None
+        )
+
+        conducted_w = dbm_to_watts(self.emitter_power_dbm)
+        comp_map: dict[str, np.ndarray] = {}
+        comp_freqs: dict[str, float] = {}
+        processed_signals: list[Signal] = []
+
+        for tx, tx_sig in zip(connected_txs, tx_signals, strict=True):
+            iq = scale_iq_to_power_watts(tx_sig.data, conducted_w)
+            if iq.size < target_len:
+                iq = np.pad(iq, (0, target_len - iq.size))
+            elif iq.size > target_len:
+                iq = iq[:target_len]
+            if path_table is not None:
+                iq = ChannelRenderer(target_rate).apply(iq, path_table, tx_id=tx.identifier, rx_id=receiver.identifier)
+            tx_sig.data = iq.astype(np.complex64, copy=False)
+            tx_sig["sample_rate"] = target_rate
+            comp_map[tx.identifier] = tx_sig.data
+            if "center_freq" in tx_sig.keys():  # noqa: SIM118
+                comp_freqs[tx.identifier] = float(tx_sig["center_freq"])
+            processed_signals.append(tx_sig)
+
+        combined = Signal(data=None, component_signals=processed_signals)
+        combined.add_parent(self, register=False)
+        combined["rx_id"] = receiver.identifier
+        combined["rx_lat"] = float(rx_pos.lat)
+        combined["rx_lon"] = float(rx_pos.lon)
+        combined["rx_alt"] = float(rx_pos.alt)
+        combined["tx_ids"] = tuple(tx.identifier for tx in connected_txs)
+        combined["num_transmitters"] = len(connected_txs)
+        combined["frame_index"] = frame_index
+        for sig in processed_signals:
+            sig.add_parent(combined, register=False)
+
+        if self.receiver_chain is not None and comp_map:
+            rx_out = self.receiver_chain.process_components(comp_map, component_freqs_hz=comp_freqs, block_index=frame_index)
+            combined.data = rx_out.iq
+            combined["sample_rate"] = rx_out.sample_rate_hz
+            combined["power_plane"] = rx_out.power_plane.value
+            combined["clipped_fraction"] = rx_out.clipped_fraction
+            combined["agc_gain_db_final"] = rx_out.agc_gain_db_final
+        else:
+            mix = np.sum([s.data.astype(np.complex128) for s in processed_signals], axis=0).astype(np.complex64) if processed_signals else np.zeros(target_len, dtype=np.complex64)
+            combined.data = mix
+            combined["sample_rate"] = float(receiver.sample_rate)
+
+        return combined
+
     def _generate_receiver_signal(self, receiver: Receiver, frame_index: int) -> Signal:
+        if self.channel_provider is not None or self.receiver_chain is not None:
+            return self._generate_physical_receiver_signal(receiver, frame_index)
         """Generate the complete signal for a receiver.
 
         This combines signals from all transmitters that have a path to this

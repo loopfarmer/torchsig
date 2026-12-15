@@ -20,7 +20,7 @@ import bisect
 import json
 import threading
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar, Self
 
 import numpy as np
 
@@ -31,7 +31,7 @@ from torchsig.utils.file_handlers.metadata_reader import MetadataReader
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-__all__ = ["SigMFBackgroundGenerator", "SigMFReader", "SigMFWriter"]
+__all__ = ["SigMFBackgroundGenerator", "SigMFReader", "SigMFStreamWriter", "SigMFWriter"]
 
 _PRESCALED_IQ_THRESHOLD = 2.0
 _BATCH_PAIR_LEN = 2
@@ -80,7 +80,12 @@ def _raw_to_complex64(raw: np.ndarray) -> np.ndarray:
     return (raw["i"].astype(np.float32) + 1j * raw["q"].astype(np.float32)).astype(np.complex64)
 
 
-def _complex_to_sigmf_raw(samples: np.ndarray, sigmf_dtype: str) -> np.ndarray:
+def _complex_to_sigmf_raw(
+    samples: np.ndarray,
+    sigmf_dtype: str,
+    *,
+    full_scale: float | None = None,
+) -> np.ndarray:
     """Convert complex IQ samples into the requested SigMF binary layout."""
     np_dtype = _resolve_sigmf_numpy_dtype(sigmf_dtype)
     arr = np.asarray(samples, dtype=np.complex64).reshape(-1)
@@ -98,9 +103,14 @@ def _complex_to_sigmf_raw(samples: np.ndarray, sigmf_dtype: str) -> np.ndarray:
         lo, hi = 0.0, 255.0
         scale = 127.5
 
-    max_mag = max(float(np.max(np.abs(arr.real))), float(np.max(np.abs(arr.imag)))) if arr.size else 1.0
-    # Preserve exact integer values if callers pass pre-scaled IQ; otherwise scale normalized [-1, 1] IQ
-    use_scale = 1.0 if max_mag > _PRESCALED_IQ_THRESHOLD else scale
+    if full_scale is not None:
+        if full_scale <= 0.0:
+            raise ValueError("full_scale must be positive")
+        use_scale = scale / float(full_scale)
+    else:
+        max_mag = max(float(np.max(np.abs(arr.real))), float(np.max(np.abs(arr.imag)))) if arr.size else 1.0
+        # Preserve exact integer values if callers pass pre-scaled IQ; otherwise scale normalized [-1, 1] IQ
+        use_scale = 1.0 if max_mag > _PRESCALED_IQ_THRESHOLD else scale
     re_v = arr.real * use_scale + (127.5 if sigmf_dtype == "cu8" else 0.0)
     im_v = arr.imag * use_scale + (127.5 if sigmf_dtype == "cu8" else 0.0)
     field_i = np_dtype.fields["i"][0]
@@ -129,13 +139,20 @@ class SigMFReader(MetadataReader):
 
     SIGMF_DTYPE_MAP: ClassVar[dict[str, np.dtype[Any]]] = _SIGMF_DTYPE_MAP
 
-    def __init__(self, root: str | Path, *, num_iq_samples: int | None = None) -> None:
+    def __init__(
+        self,
+        root: str | Path,
+        *,
+        num_iq_samples: int | None = None,
+        allow_partial_last_record: bool = False,
+    ) -> None:
         base_dir = Path(root).resolve()
         if base_dir.is_file():
             base_dir = base_dir.parent
         super().__init__(base_dir)
         self.root = Path(root).resolve()
         self._explicit_num_iq_samples = num_iq_samples
+        self.allow_partial_last_record = bool(allow_partial_last_record)
 
         self.data_files = _discover_sigmf_data_files(self.root)
         if not self.data_files:
@@ -153,7 +170,7 @@ class SigMFReader(MetadataReader):
         self.file_start_indices: list[int] = []
 
         if self._standalone_mode:
-            self._init_standalone(num_iq_samples=num_iq_samples)
+            self._init_standalone(num_iq_samples=num_iq_samples, allow_partial_last_record=self.allow_partial_last_record)
         else:
             self._init_sidecar()
 
@@ -189,7 +206,7 @@ class SigMFReader(MetadataReader):
         if self.dataset_size != self.total_elements:
             raise ValueError(f"Metadata contains {self.dataset_size} elements, but SigMF files contain {self.total_elements}.")
 
-    def _init_standalone(self, *, num_iq_samples: int | None) -> None:
+    def _init_standalone(self, *, num_iq_samples: int | None, allow_partial_last_record: bool = False) -> None:
         all_labels: list[str] = []
         sample_rates: list[float] = []
         cum = 0
@@ -216,11 +233,15 @@ class SigMFReader(MetadataReader):
 
             if rec_len is not None:
                 rec_len_i = int(rec_len)
-                if rec_len_i <= 0 or n_total % rec_len_i != 0:
+                if rec_len_i <= 0 or (n_total % rec_len_i != 0 and not allow_partial_last_record):
                     raise ValueError(f"{data_file} ({n_total} samples) is not divisible by num_iq_samples={rec_len_i}.")
                 n_recs = n_total // rec_len_i
                 for k in range(n_recs):
                     self._records.append((file_idx, k * rec_len_i, rec_len_i))
+                rem = n_total % rec_len_i
+                if rem > 0 and allow_partial_last_record:
+                    self._records.append((file_idx, n_recs * rec_len_i, rem))
+                    cum += 1
                 cum += n_recs
             elif len(captures) > 1 and all("core:sample_start" in c for c in captures):
                 starts = sorted(int(c["core:sample_start"]) for c in captures if 0 <= int(c["core:sample_start"]) < n_total)
@@ -443,6 +464,7 @@ class SigMFWriter(FileWriter):
         author: str | None = None,
         description: str | None = None,
         hw: str | None = None,
+        full_scale: float | None = None,
     ) -> None:
         """Initialize a SigMF dataset writer.
 
@@ -453,6 +475,7 @@ class SigMFWriter(FileWriter):
             author: Optional ``core:author`` metadata string.
             description: Optional ``core:description`` metadata string.
             hw: Optional ``core:hw`` metadata string.
+            full_scale: Optional explicit full-scale magnitude for integer conversion.
         """
         super().__init__(root=root)
         _resolve_sigmf_numpy_dtype(datatype)
@@ -461,6 +484,7 @@ class SigMFWriter(FileWriter):
         self.author = author
         self.description = description
         self.hw = hw
+        self.full_scale = None if full_scale is None else float(full_scale)
         self._lock = threading.Lock()
         self._is_open = False
         self._records_written = 0
@@ -561,13 +585,13 @@ class SigMFWriter(FileWriter):
             arr = np.asarray(sig.data).reshape(-1)
             rec_len = int(arr.size)
             rec_lengths.add(rec_len)
-            raw_chunks.append(_complex_to_sigmf_raw(arr, self.datatype))
+            raw_chunks.append(_complex_to_sigmf_raw(arr, self.datatype, full_scale=self.full_scale))
 
             sig_meta = sig.get_full_metadata()
             sr = sig_meta.get("sample_rate", self.sample_rate)
             if sr is not None:
                 sample_rates.append(float(sr))
-            cap_fc = float(sig_meta.get("center_freq", 0.0)) if sig.component_signals else 0.0
+            cap_fc = float(sig_meta.get("center_freq", 0.0))
             captures.append({"core:sample_start": int(offset), "core:frequency": cap_fc})
 
             if sig.component_signals:
@@ -638,6 +662,83 @@ class SigMFWriter(FileWriter):
     def teardown(self) -> None:
         """Close the SigMF writer."""
         self._is_open = False
+
+
+class SigMFStreamWriter:
+    """Append continuous IQ blocks to a single SigMF v1.x recording with ``torchsig_session`` extension."""
+
+    def __init__(
+        self,
+        stem: str | Path,
+        *,
+        sample_rate_hz: float,
+        center_freq_hz: float = 0.0,
+        datatype: str = "cf32_le",
+        description: str | None = None,
+        full_scale: float | None = None,
+        extra_global: dict[str, Any] | None = None,
+    ) -> None:
+        self.stem = Path(stem)
+        self.data_path = self.stem.with_suffix(".sigmf-data")
+        self.meta_path = self.stem.with_suffix(".sigmf-meta")
+        _resolve_sigmf_numpy_dtype(datatype)
+        self.datatype = datatype
+        self.sample_rate_hz = float(sample_rate_hz)
+        self.center_freq_hz = float(center_freq_hz)
+        self.description = description
+        self.full_scale = None if full_scale is None else float(full_scale)
+        self.extra_global = dict(extra_global or {})
+        self.samples_written = 0
+        self._annotations: list[dict[str, Any]] = []
+        self._handle: Any = None
+
+    def __enter__(self) -> Self:
+        """Open the SigMF data file for binary chunk writes."""
+        self.data_path.parent.mkdir(parents=True, exist_ok=True)
+        self._handle = self.data_path.open("wb")
+        return self
+
+    def write_chunk(self, iq: np.ndarray, *, annotations: Sequence[dict[str, Any]] = ()) -> None:
+        """Append one IQ chunk and optional annotation entries."""
+        if self._handle is None:
+            raise RuntimeError("SigMFStreamWriter is not open; use as a context manager")
+        raw = _complex_to_sigmf_raw(iq, self.datatype, full_scale=self.full_scale)
+        if raw.size > 0:
+            self._handle.write(raw.tobytes())
+            self.samples_written += int(raw.size)
+        for ann in annotations:
+            self._annotations.append(dict(ann))
+
+    def add_annotation(self, annotation: dict[str, Any]) -> None:
+        """Append a SigMF annotation mapping."""
+        self._annotations.append(dict(annotation))
+
+    def close(self) -> None:
+        """Flush IQ file and finalize `.sigmf-meta` JSON."""
+        if self._handle is not None:
+            self._handle.flush()
+            self._handle.close()
+            self._handle = None
+        global_meta: dict[str, Any] = {
+            "core:datatype": self.datatype,
+            "core:version": "1.0.0",
+            "core:sample_rate": self.sample_rate_hz,
+            "core:recorder": "torchsig-session",
+            "core:extensions": [{"name": "torchsig_session", "version": "1.0.0", "optional": True}],
+            **self.extra_global,
+        }
+        if self.description is not None:
+            global_meta["core:description"] = self.description
+        meta = {
+            "global": global_meta,
+            "captures": [{"core:sample_start": 0, "core:frequency": self.center_freq_hz}],
+            "annotations": self._annotations,
+        }
+        self.meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+
+    def __exit__(self, exc_type: object, exc_val: object, exc_tb: object) -> None:
+        """Flush IQ data and write finalized SigMF metadata on context exit."""
+        self.close()
 
 
 class SigMFBackgroundGenerator:

@@ -11,7 +11,7 @@ import yaml
 
 from torchsig.datasets.datamodules import TorchSigDataModule
 from torchsig.transforms.metadata_transforms import GroupingLabel
-from torchsig.utils.file_handlers import HDF5Writer, HomogeneousHDF5Writer, PackedHDF5Writer, PackedNPYWriter
+from torchsig.utils.file_handlers import HDF5Writer, HomogeneousHDF5Writer, PackedHDF5Writer, PackedNPYWriter, SigMFWriter, StructuredHDF5Writer
 from torchsig.utils.yaml import load_config_from_yaml
 
 if TYPE_CHECKING:
@@ -24,6 +24,8 @@ FILE_WRITERS = {
     "packed": PackedHDF5Writer,
     "homogeneous": HomogeneousHDF5Writer,
     "packed-npy": PackedNPYWriter,
+    "sigmf": SigMFWriter,
+    "structured": StructuredHDF5Writer,
 }
 
 
