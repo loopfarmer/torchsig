@@ -22,6 +22,7 @@ from __future__ import annotations
 import numpy as np
 
 from torchsig.signals.builder import BaseSignalGenerator
+from torchsig.signals.phy_truth import should_include_phy_truth
 from torchsig.signals.signal_types import Signal
 from torchsig.utils.dsp import (
     TorchSigComplexDataType,
@@ -49,29 +50,44 @@ def _bits_to_ppm_chips(bits: np.ndarray) -> np.ndarray:
     return chips
 
 
-def build_adsb_chip_stream(num_chips: int, frame_type: str, rng: np.random.Generator) -> np.ndarray:
+def build_adsb_chip_stream(
+    num_chips: int,
+    frame_type: str,
+    rng: np.random.Generator,
+    *,
+    return_bits: bool = False,
+) -> np.ndarray | tuple[np.ndarray, np.ndarray]:
     """Builds a chip stream of repeated ADS-B frames (preamble + PPM data).
 
     Args:
         num_chips: Total chips to produce.
         frame_type: 'long' (112-bit) or 'short' (56-bit).
         rng: Random number generator.
+        return_bits: Whether to also return concatenated payload bits.
 
     Returns:
-        np.ndarray: Float chip stream of length num_chips, values in {0, 1}.
+        np.ndarray: Float chip stream of length num_chips, values in {0, 1}, or
+            ``(chips, bits)`` when ``return_bits=True``.
     """
     data_bits_per_frame = ADSB_LONG_FRAME_BITS if frame_type == "long" else ADSB_SHORT_FRAME_BITS
-    data_chips = _bits_to_ppm_chips(rng.integers(0, 2, data_bits_per_frame).astype(np.float32))
+    first_bits = rng.integers(0, 2, data_bits_per_frame)
+    data_chips = _bits_to_ppm_chips(first_bits.astype(np.float32))
     frame = np.concatenate([ADSB_PREAMBLE_CHIPS, data_chips])
     frame_len = len(frame)
 
     num_frames = int(np.ceil(num_chips / frame_len))
     # Regenerate random data per frame for variety
     frames = [frame]
+    bit_frames = [first_bits]
     for _ in range(num_frames - 1):
-        d = _bits_to_ppm_chips(rng.integers(0, 2, data_bits_per_frame).astype(np.float32))
+        b = rng.integers(0, 2, data_bits_per_frame)
+        bit_frames.append(b)
+        d = _bits_to_ppm_chips(b.astype(np.float32))
         frames.append(np.concatenate([ADSB_PREAMBLE_CHIPS, d]))
-    return np.concatenate(frames)[:num_chips]
+    chips = np.concatenate(frames)[:num_chips]
+    if not return_bits:
+        return chips
+    return chips, np.concatenate(bit_frames).astype(np.uint8)
 
 
 def adsb_modulator_baseband(
@@ -79,7 +95,9 @@ def adsb_modulator_baseband(
     max_num_samples: int,
     oversampling_rate_nominal: int,
     rng: np.random.Generator | None = None,
-) -> np.ndarray:
+    *,
+    return_phy_truth: bool = False,
+) -> np.ndarray | tuple[np.ndarray, dict[str, object]]:
     """ADS-B OOK modulator at complex baseband.
 
     Args:
@@ -103,7 +121,11 @@ def adsb_modulator_baseband(
         rng = np.random.default_rng()
 
     num_chips = max(1, int(np.ceil(max_num_samples / oversampling_rate_nominal)))
-    chips = build_adsb_chip_stream(num_chips, frame_type, rng)
+    if return_phy_truth:
+        chips, bits = build_adsb_chip_stream(num_chips, frame_type, rng, return_bits=True)
+    else:
+        chips = build_adsb_chip_stream(num_chips, frame_type, rng)
+        bits = np.empty(0, dtype=np.uint8)
 
     # Each chip → osr samples (rectangular pulse per chip)
     iq = np.repeat(chips, oversampling_rate_nominal).astype(TorchSigComplexDataType)
@@ -113,7 +135,17 @@ def adsb_modulator_baseband(
     elif len(iq) < max_num_samples:
         iq = pad_head_tail_to_length(iq, max_num_samples)
 
-    return iq
+    if not return_phy_truth:
+        return iq
+
+    phy_truth: dict[str, object] = {
+        "phy_bits": bits,
+        "phy_chips": chips.astype(np.uint8),
+        "phy_preamble_chips": ADSB_PREAMBLE_CHIPS.astype(np.uint8).copy(),
+        "phy_frame_type": frame_type,
+        "phy_samples_per_chip": float(oversampling_rate_nominal),
+    }
+    return iq, phy_truth
 
 
 def adsb_modulator(
@@ -122,7 +154,9 @@ def adsb_modulator(
     sample_rate: float,
     num_samples: int,
     rng: np.random.Generator | None = None,
-) -> np.ndarray:
+    *,
+    return_phy_truth: bool = False,
+) -> np.ndarray | tuple[np.ndarray, dict[str, object]]:
     """ADS-B modulator: builds OOK chip stream and resamples to target bandwidth.
 
     Args:
@@ -158,12 +192,29 @@ def adsb_modulator(
     resample_rate_ideal = oversampling_rate / oversampling_rate_nominal
     max_num_samples = max(oversampling_rate_nominal, int(np.floor(num_samples / resample_rate_ideal)))
 
-    baseband = adsb_modulator_baseband(frame_type, max_num_samples, oversampling_rate_nominal, rng)
+    if return_phy_truth:
+        baseband, phy_truth = adsb_modulator_baseband(
+            frame_type,
+            max_num_samples,
+            oversampling_rate_nominal,
+            rng,
+            return_phy_truth=True,
+        )
+    else:
+        baseband = adsb_modulator_baseband(frame_type, max_num_samples, oversampling_rate_nominal, rng)
+        phy_truth = {}
     correct_bw = multistage_polyphase_resampler(baseband, resample_rate_ideal)
     correct_bw *= 1 / resample_rate_ideal
 
     correct_bw = slice_head_tail_to_length(correct_bw, num_samples) if len(correct_bw) > num_samples else pad_head_tail_to_length(correct_bw, num_samples)
-    return correct_bw.astype(TorchSigComplexDataType)
+    waveform = correct_bw.astype(TorchSigComplexDataType)
+    if not return_phy_truth:
+        return waveform
+
+    phy_truth["phy_samples_per_chip"] = float(oversampling_rate_nominal * resample_rate_ideal)
+    phy_truth["phy_chip_rate_hz"] = float(bandwidth)
+    phy_truth["phy_symbol_rate_hz"] = float(bandwidth / 2.0)
+    return waveform, phy_truth
 
 
 class AdsBSignalGenerator(BaseSignalGenerator):
@@ -217,6 +268,17 @@ class AdsBSignalGenerator(BaseSignalGenerator):
             frame_type = self["frame_type"]
         except AttributeError:
             frame_type = "long"
+
+        if should_include_phy_truth(self):
+            signal_data, phy_truth = adsb_modulator(
+                frame_type,
+                bandwidth,
+                sample_rate,
+                num_iq_samples_signal,
+                self.random_generator,
+                return_phy_truth=True,
+            )
+            return Signal(data=signal_data, center_freq=0, bandwidth=bandwidth, phy_cfo_hz=0.0, **phy_truth)
 
         signal_data = adsb_modulator(frame_type, bandwidth, sample_rate, num_iq_samples_signal, self.random_generator)
         return Signal(data=signal_data, center_freq=0, bandwidth=bandwidth)

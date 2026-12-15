@@ -1,0 +1,96 @@
+# default_configs/narrowband_openset_calibration.yaml
+# Open-set RF classification benchmark: known-class threshold/conformal calibration split (51 classes)
+schema_version: "2.1.1"
+dataset_id: "narrowband_openset_calibration"
+dataset_length: 25_500   # 500 items per known class (51 classes)
+seed: 20260102
+impairment_level: 2
+
+output:
+  representation: "iq"
+
+signal_sampling:
+  mode: "per_signal"
+
+open_set:
+  class_vocabulary: "torchsig-openset-v1"
+  split_role: "known_calibration"
+  protocol: "closed-known+calibration+enrolled-novel+unseen-ood"
+
+signal_generators:
+  - "ook"
+  - "4ask"
+  - "8ask"
+  - "16ask"
+  - "32ask"
+  - "64ask"
+  - "2fsk"
+  - "2gfsk"
+  - "2msk"
+  - "2gmsk"
+  - "4fsk"
+  - "4gfsk"
+  - "4msk"
+  - "4gmsk"
+  - "8fsk"
+  - "8gfsk"
+  - "8msk"
+  - "8gmsk"
+  - "16fsk"
+  - "16gfsk"
+  - "16msk"
+  - "16gmsk"
+  - "bpsk"
+  - "qpsk"
+  - "8psk"
+  - "16psk"
+  - "32psk"
+  - "64psk"
+  - "16qam"
+  - "32qam"
+  - "32qam_cross"
+  - "64qam"
+  - "128qam_cross"
+  - "256qam"
+  - "512qam_cross"
+  - "1024qam"
+  - "16apsk"
+  - "32apsk"
+  - "ofdm-64"
+  - "ofdm-128"
+  - "ofdm-256"
+  - "ofdm-512"
+  - "ofdm-1024"
+  - "fm"
+  - "am-dsb-sc"
+  - "am-dsb"
+  - "am-lsb"
+  - "am-usb"
+  - "lfm-data"
+  - "chirpss"
+  - "tone"
+
+dataset_metadata:
+  sample_rate: 10_000_000
+  num_iq_samples_dataset: 4096
+  fft_size: 64
+  fft_stride: 64
+
+  num_signals_min: 1
+  num_signals_max: 1
+  cochannel_overlap_probability: 0.0
+
+  snr_db_min: 0.0
+  snr_db_max: 50.0
+  noise_power_db: 0.0
+
+  signal_duration_in_samples_min: 3276
+  signal_duration_in_samples_max: 4096
+
+  bandwidth_min: 2500000
+  bandwidth_max: 3333333
+
+  signal_center_freq_min: -2500000
+  signal_center_freq_max: 2499999
+  frequency_min: -2500000
+  frequency_max: 2499999

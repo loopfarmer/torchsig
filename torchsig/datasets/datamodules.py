@@ -14,8 +14,26 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
-import pytorch_lightning as pl
 import torch
+
+try:
+    import pytorch_lightning as pl
+
+    _LIGHTNING_DATAMODULE_BASE: type = pl.LightningDataModule
+except ImportError:
+    pl = None  # type: ignore[assignment]
+
+    class _MissingLightningDataModule:
+        """Fallback base when the ``lightning`` optional extra is not installed."""
+
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            _ = (args, kwargs)
+            raise ImportError(
+                "lightning is required for TorchSigDataModule and SplitTorchSigDataModule; "
+                "install with `pip install torchsig[train]`"
+            )
+
+    _LIGHTNING_DATAMODULE_BASE = _MissingLightningDataModule
 from torch import Generator
 from torch.utils.data import DataLoader, Dataset, Subset, get_worker_info, random_split
 from torch.utils.data._utils.collate import default_collate
@@ -436,7 +454,7 @@ def _seed_worker(worker_id: int) -> None:
     random.seed(worker_seed)
 
 
-class TorchSigDataModule(_StructuredMaterializationMixin, pl.LightningDataModule):
+class TorchSigDataModule(_StructuredMaterializationMixin, _LIGHTNING_DATAMODULE_BASE):
     """PyTorch Lightning DataModule for creating and loading TorchSig datasets.
 
     This DataModule handles:
@@ -626,7 +644,7 @@ class TorchSigDataModule(_StructuredMaterializationMixin, pl.LightningDataModule
         shuffle: bool = True,
         collate_fn: Callable | None = None,
         target_labels: list[str] | None = None,
-        signal_generators: str | list = "all",
+        signal_generators: str | list | None = None,
         sampling_grouping: GroupingLabel | str | Path | Mapping[str, Any] | None = None,
         metadata_transforms: Sequence[MetadataTransform | str | Path | Mapping[str, Any]] | None = None,
         **kwargs,
@@ -693,6 +711,8 @@ class TorchSigDataModule(_StructuredMaterializationMixin, pl.LightningDataModule
         elif cfg.output_representation == "iq":
             additional_transforms.append(ComplexTo2D())
 
+        resolved_signal_generators = getattr(cfg, "signal_generators", "all") if signal_generators is None else signal_generators
+
         return cls(
             root=root,
             metadata=dataset_metadata,
@@ -712,7 +732,7 @@ class TorchSigDataModule(_StructuredMaterializationMixin, pl.LightningDataModule
             transforms=additional_transforms,
             metadata_transforms=metadata_transforms,
             target_labels=target_labels or None,
-            signal_generators=signal_generators,
+            signal_generators=resolved_signal_generators,
             sampling_grouping=sampling_grouping,
             seed=cfg.seed,
             experiment_config=cfg.experiment_config,
@@ -863,7 +883,7 @@ class TorchSigDataModule(_StructuredMaterializationMixin, pl.LightningDataModule
         return self._build_dataloader(self.test, shuffle=False)
 
 
-class SplitTorchSigDataModule(_StructuredMaterializationMixin, pl.LightningDataModule):
+class SplitTorchSigDataModule(_StructuredMaterializationMixin, _LIGHTNING_DATAMODULE_BASE):
     """Lightning DataModule for independently generated TorchSig data splits.
 
     This DataModule creates separate static training, validation, and test
@@ -917,7 +937,7 @@ class SplitTorchSigDataModule(_StructuredMaterializationMixin, pl.LightningDataM
         test_cfg: TorchSigDatasetConfig | str | Path,
         root: str | Path,
         *,
-        signal_generators: str | list[str] = "all",
+        signal_generators: str | list[str] | None = None,
         batch_size: int = 1,
         num_workers: int | None = None,
         create_batch_size: int = 8,
@@ -1008,7 +1028,7 @@ class SplitTorchSigDataModule(_StructuredMaterializationMixin, pl.LightningDataM
         dataset = TorchSigIterableDataset(
             metadata=_dataset_metadata(cfg),
             transforms=_config_transforms(cfg),
-            signal_generators=self.signal_generators,
+            signal_generators=cfg.signal_generators if self.signal_generators is None else self.signal_generators,
             seed=cfg.seed,
             experiment_config=cfg.experiment_config,
         )

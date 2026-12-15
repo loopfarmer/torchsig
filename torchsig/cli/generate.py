@@ -77,7 +77,7 @@ def generate_dataset(argv: Sequence[str] | None = None) -> Path:
     args = build_parser().parse_args(argv)
     cfg = load_config_from_yaml(args.config)
     writer, writer_options = resolve_file_writer(cfg.file_writer_name, cfg.file_writer_kwargs, args.file_handler, args.writer_option)
-    signal_generators: str | list[str] = args.signal_generator or "all"
+    signal_generators: str | list[str] = args.signal_generator or getattr(cfg, "signal_generators", "all")
     sampling_grouping = None
     if args.sampling_grouping is not None:
         grouping_path = Path(args.sampling_grouping)
