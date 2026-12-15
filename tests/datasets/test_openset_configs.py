@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from torchsig.datasets import TorchSigDataModule
+from torchsig.datasets import TorchSigDataModule, TorchSigIterableDataset
 from torchsig.signals.signal_lists import CLASS_FAMILY_DICT
 from torchsig.utils.yaml import load_config_from_yaml
 
@@ -49,3 +49,14 @@ def test_openset_configs_load_valid_disjoint_class_partitions(tmp_path) -> None:
         overwrite=True,
     )
     assert dm.signal_generators == loaded["unseen_ood"].signal_generators
+
+
+def test_openset_generated_labels_use_one_vocabulary():
+    expected = {"known_train": range(51), "known_calibration": range(51), "enrolled_novel": range(51, 57), "unseen_ood": range(57, 62)}
+    for role, filename in OPENSET_CONFIGS.items():
+        cfg = load_config_from_yaml(CONFIGS_DIR / filename)
+        ds = TorchSigIterableDataset(metadata=cfg.dataset_metadata, signal_generators=cfg.signal_generators, seed=cfg.seed)
+        assert [g.class_index for g in ds.signal_generators] == list(expected[role])
+        comp = next(ds).component_signals[0]
+        assert comp.class_index in expected[role]
+        assert ds["class_names"][comp.class_index] == comp.class_name
