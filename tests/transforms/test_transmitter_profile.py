@@ -147,3 +147,13 @@ def test_geo_transmitter_preserves_profile_across_frames_and_receivers() -> None
         assert tx_sig["tx_profile"] == profile.to_metadata_dict()
         leaves = tx_sig.component_signals or [tx_sig]
         assert all(leaf["tx_id"] == "geo-tx-a" for leaf in leaves)
+
+
+def test_round_robin_reseed_replays_transmitter_and_iq():
+    pool = TransmitterProfilePool.from_count(3, seed=11, assignment="round_robin")
+    pool.seed(17)
+    first = pool(Signal(data=np.ones(128, np.complex64)))
+    pool.seed(17)
+    replay = pool(Signal(data=np.ones(128, np.complex64)))
+    assert first["tx_id"] == replay["tx_id"]
+    np.testing.assert_array_equal(first.data, replay.data)

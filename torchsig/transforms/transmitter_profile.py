@@ -315,6 +315,11 @@ class TransmitterProfilePool(SignalTransform):
             **kwargs,
         )
 
+    def seed(self, seed: int) -> None:
+        """Restart the assignment sequence and impairment RNG together."""
+        super().seed(seed)
+        self._cursor = 0
+
     def set_active_tx(self, tx_id: str | None) -> None:
         """Pin (or unpin when ``None``) a specific transmitter ID across subsequent bursts."""
         if tx_id is not None and tx_id not in self._id_to_index:
