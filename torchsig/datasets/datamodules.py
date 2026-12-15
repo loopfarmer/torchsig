@@ -937,7 +937,7 @@ class SplitTorchSigDataModule(_StructuredMaterializationMixin, _LIGHTNING_DATAMO
         test_cfg: TorchSigDatasetConfig | str | Path,
         root: str | Path,
         *,
-        signal_generators: str | list[str] = "all",
+        signal_generators: str | list[str] | None = None,
         batch_size: int = 1,
         num_workers: int | None = None,
         create_batch_size: int = 8,
@@ -1028,7 +1028,7 @@ class SplitTorchSigDataModule(_StructuredMaterializationMixin, _LIGHTNING_DATAMO
         dataset = TorchSigIterableDataset(
             metadata=_dataset_metadata(cfg),
             transforms=_config_transforms(cfg),
-            signal_generators=self.signal_generators,
+            signal_generators=cfg.signal_generators if self.signal_generators is None else self.signal_generators,
             seed=cfg.seed,
             experiment_config=cfg.experiment_config,
         )
