@@ -364,6 +364,10 @@ def frequency_hopping_modulator(
 
     half_sr = 0.5 * sample_rate
     in_band_mask = (np.abs(plan) + 0.5 * (eff_hop_bw if hop_modulation != "tone" else 0.0)) <= (half_sr + 1e-6)
+    if not np.isfinite(plan).all():
+        raise ValueError("frequency_plan must contain finite frequencies")
+    if not allow_out_of_band_hops and not in_band_mask.all():
+        raise ValueError("frequency_plan exceeds the receiver band. Set allow_out_of_band_hops=True to permit silent hops.")
     in_band_indices = np.flatnonzero(in_band_mask)
     oob_indices = np.flatnonzero(~in_band_mask)
 
