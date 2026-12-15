@@ -13,6 +13,7 @@ signal_sampling:
   mode: "per_signal"
 
 open_set:
+  class_vocabulary: "torchsig-openset-v1"
   split_role: "known_calibration"
   protocol: "closed-known+calibration+enrolled-novel+unseen-ood"
 

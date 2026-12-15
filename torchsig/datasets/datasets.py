@@ -292,7 +292,9 @@ class TorchSigIterableDataset(HierarchicalMetadataObject, IterableDataset):
         self.transforms = [] if transforms is None else transforms
         self.component_transforms = [] if component_transforms is None else component_transforms
         self._metadata_logging_sample_index = 0
-        if not hasattr(self, "class_names"):
+        if hasattr(self, "class_vocabulary"):
+            self["class_names"] = list(self["class_vocabulary"])
+        elif not hasattr(self, "class_names"):
             self["class_names"] = []
         if "num_signals_min" not in self.keys():
             self["num_signals_min"] = 1
@@ -636,12 +638,17 @@ class TorchSigIterableDataset(HierarchicalMetadataObject, IterableDataset):
         except AttributeError:
             pass  # Proceed without validation at the caller's risk.
 
+        if hasattr(self, "class_vocabulary"):
+            mapped_index = self["class_names"].index(signal_generator["class_name"])
+            if class_index is not None and class_index != mapped_index:
+                raise ValueError("class_index conflicts with the configured class vocabulary")
+            class_index = mapped_index
         resolved_class_index = len(self.signal_generators) if class_index is None else class_index
         signal_generator["class_index"] = resolved_class_index
 
         self.signal_generators.append(signal_generator)
 
-        if hasattr(signal_generator, "class_name") and signal_generator["class_name"] is not None:
+        if not hasattr(self, "class_vocabulary") and hasattr(signal_generator, "class_name") and signal_generator["class_name"] is not None:
             self["class_names"].append(signal_generator["class_name"])
 
         if probability is not None:
