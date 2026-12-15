@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 
 from torchsig.datasets import TorchSigDataModule, TorchSigIterableDataset
+from torchsig.datasets.datamodules import SplitTorchSigDataModule
 from torchsig.signals.signal_lists import CLASS_FAMILY_DICT
 from torchsig.utils.yaml import load_config_from_yaml
 
@@ -60,3 +62,14 @@ def test_openset_generated_labels_use_one_vocabulary():
         comp = next(ds).component_signals[0]
         assert comp.class_index in expected[role]
         assert ds["class_names"][comp.class_index] == comp.class_name
+
+
+def test_split_module_materializes_only_configured_classes(tmp_path):
+    configs = [replace(load_config_from_yaml(CONFIGS_DIR / OPENSET_CONFIGS[key]), dataset_length=2) for key in ("known_train", "enrolled_novel", "unseen_ood")]
+    dm = SplitTorchSigDataModule(*configs, root=tmp_path, create_batch_size=2, create_num_workers=0)
+    dm.prepare_data()
+    dm.setup()
+    for split, ids in zip((dm.train, dm.val, dm.test), (range(51), range(51, 57), range(57, 62)), strict=True):
+        for i in range(2):
+            _, label = split[i]
+            assert int(label) in ids
