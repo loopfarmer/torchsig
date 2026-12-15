@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+from itertools import islice
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
-from torch.utils.data import IterableDataset
+from torch.utils.data import IterableDataset, get_worker_info
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping
@@ -158,7 +159,9 @@ def compute_pairwise_sir_db(
 def _align_component_to_window(comp: Signal, num_samples: int) -> np.ndarray:
     aligned = np.zeros(num_samples, dtype=np.complex64)
     comp_data = np.asarray(comp.data, dtype=np.complex64).reshape(-1)
-    if comp_data.size == 0 or num_samples <= 0:
+    if comp_data.size == 0:
+        raise ValueError("Stem extraction requires component IQ samples. Annotation-only components cannot be separated.")
+    if num_samples <= 0:
         return aligned
     try:
         start = int(comp["start_in_samples"])
@@ -334,6 +337,7 @@ class CoChannelStemDataset(IterableDataset):
             raise ValueError("max_resample_attempts must be an integer >= 1")
 
         self.source = source
+        self._worker_seeded = False
         self.max_components = max_components
         self.length = length
         self.sort_by_power = sort_by_power
@@ -348,13 +352,30 @@ class CoChannelStemDataset(IterableDataset):
             raise TypeError("CoChannelStemDataset has no fixed length when length=None")
         return self.length
 
+    def seed(self, seed: int) -> None:
+        """Forward TorchSig loader seeds to the waveform generator."""
+        if hasattr(self.source, "seed"):
+            self.source.seed(seed)
+            self._worker_seeded = get_worker_info() is not None
+
     def __iter__(self) -> Iterator[dict[str, Any]]:
         """Yield extracted co-channel separation stem dicts from ``self.source``."""
+        worker = get_worker_info()
+        limit = self.length
+        if worker is not None:
+            if limit is not None:
+                limit = len(range(worker.id, limit, worker.num_workers))
+            if hasattr(self.source, "seed") and not self._worker_seeded:
+                self.seed(worker.seed)
         iterator = iter(self.source)
+        if worker is not None and not hasattr(self.source, "seed"):
+            iterator = islice(iterator, worker.id, None, worker.num_workers)
         emitted = 0
-        while self.length is None or emitted < self.length:
+        while limit is None or emitted < limit:
             for _ in range(self.max_resample_attempts):
-                sample = next(iterator)
+                sample = next(iterator, None)
+                if sample is None:
+                    return
                 stems_dict = extract_cochannel_stems(
                     sample,
                     max_components=self.max_components,
