@@ -286,7 +286,7 @@ class SigMFReader(MetadataReader):
             label = ann.get("core:label")
             if label is not None:
                 kw["class_name"] = str(label)
-                if label in self.class_list:
+                if ann.get("torchsig:class_index") is None and label in self.class_list:
                     kw["class_index"] = self.class_list.index(label)
 
             f_lo = ann.get("core:freq_lower_edge")
@@ -303,7 +303,7 @@ class SigMFReader(MetadataReader):
 
             if ann.get("torchsig:snr_db") is not None:
                 kw["snr_db"] = float(ann["torchsig:snr_db"])
-            if "class_index" not in kw and ann.get("torchsig:class_index") is not None:
+            if ann.get("torchsig:class_index") is not None:
                 kw["class_index"] = int(ann["torchsig:class_index"])
             if ann.get("core:comment") is not None:
                 kw["comment"] = str(ann["core:comment"])
@@ -600,6 +600,8 @@ class SigMFWriter(FileWriter):
             "core:recorder": "torchsig",
         }
         if sample_rates:
+            if len(set(sample_rates)) > 1:
+                raise ValueError("SigMF requires a single sample rate per batch. Write different rates in separate batches.")
             global_meta["core:sample_rate"] = float(sample_rates[0])
         elif self.sample_rate is not None:
             global_meta["core:sample_rate"] = float(self.sample_rate)
