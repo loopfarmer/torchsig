@@ -138,3 +138,14 @@ def test_pyproject_slimmed_core_deps_and_extras() -> None:
     extras = pyproject["project"]["optional-dependencies"]
     for key in ("train", "viz", "image", "sigmf", "all", "dev"):
         assert key in extras
+
+
+def test_augmentation_masks_stay_on_device(monkeypatch):
+    def reject_scalar_read(_tensor):
+        pytest.fail("Python branching on a tensor synchronizes accelerator execution")
+
+    x = torch.randn(4, 128, dtype=torch.complex64)
+    with monkeypatch.context() as patch:
+        patch.setattr(torch.Tensor, "__bool__", reject_scalar_read)
+        result = BatchedTorchImpairments()(x)
+    assert result.shape == x.shape
