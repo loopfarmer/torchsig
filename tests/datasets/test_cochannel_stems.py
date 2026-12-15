@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
+from torch.utils.data import DataLoader
 
 from torchsig.datasets import (
     OVERLAP_REGIMES,
@@ -15,6 +16,7 @@ from torchsig.datasets import (
     materialize_structured_dataset,
 )
 from torchsig.signals.signal_types import Signal
+from torchsig.utils.data_loading import WorkerSeedingDataLoader
 from torchsig.utils.defaults import TorchSigDefaults
 
 
@@ -130,3 +132,21 @@ def test_cochannel_stem_dataset_structured_hdf5_round_trip(tmp_path) -> None:
             np.testing.assert_allclose(reconstructed, item["mixture"], atol=1e-5, rtol=1e-5)
     finally:
         materialized.close()
+
+
+def test_annotation_only_component_is_rejected():
+    annotation = Signal(data=np.empty(0, np.complex64), duration_in_samples=16)
+    sample = Signal(data=np.ones(16, np.complex64), component_signals=[annotation])
+    with pytest.raises(ValueError, match="Annotation-only"):
+        extract_cochannel_stems(sample, max_components=1)
+
+
+def _first_sample(batch):
+    return int(batch[0]["mixture"][0].real)
+
+
+@pytest.mark.parametrize("loader", [DataLoader, WorkerSeedingDataLoader])
+def test_workers_share_one_odd_length_epoch(loader):
+    source = [Signal(data=np.full(16, i, np.complex64)) for i in range(10)]
+    dataset = CoChannelStemDataset(source, length=5)
+    assert list(loader(dataset, batch_size=1, num_workers=2, collate_fn=_first_sample)) == list(range(5))
