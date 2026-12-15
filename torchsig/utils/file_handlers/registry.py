@@ -14,7 +14,7 @@ from .npy import NPYReader
 from .ogg import OGGReader
 from .packed_hdf5 import PackedHDF5Reader, PackedHDF5Writer
 from .packed_npy import PackedNPYReader, PackedNPYWriter
-from .sigmf import SigMFReader
+from .sigmf import SigMFReader, SigMFWriter
 from .structured_hdf5 import StructuredHDF5Reader, StructuredHDF5Writer
 from .wav import WAVReader
 
@@ -133,7 +133,7 @@ def _builtin_registry() -> FileHandlerRegistry:
             BackendSpec("npy", NPYReader, capabilities=frozenset({"memory_mapping"})),
             BackendSpec("wav", WAVReader, capabilities=frozenset({"variable_shape", "multiprocessing_safe"})),
             BackendSpec("ogg", OGGReader, capabilities=frozenset({"variable_shape", "multiprocessing_safe"})),
-            BackendSpec("sigmf", SigMFReader, capabilities=frozenset({"variable_shape"})),
+            BackendSpec("sigmf", SigMFReader, SigMFWriter, capabilities=frozenset({"variable_shape", "components", "multiprocessing_safe"})),
         ]
     )
 

@@ -6,6 +6,7 @@ import numpy as np
 import scipy.signal as sp
 
 from torchsig.signals.builder import BaseSignalGenerator
+from torchsig.signals.phy_truth import should_include_phy_truth, symbol_indices_to_bits
 from torchsig.signals.signal_types import Signal
 from torchsig.utils.dsp import (
     TorchSigComplexDataType,
@@ -217,7 +218,8 @@ def fsk_modulator_baseband(
     oversampling_rate_nominal: int,
     rng: np.random.Generator | None = None,
     params: tuple[float, float | None, int | None] | None = None,
-) -> np.ndarray:
+    return_phy_truth: bool = False,
+) -> np.ndarray | tuple[np.ndarray, dict[str, object]]:
     """FSK modulator at baseband. For Gaussian type (GFSK, GMSK) variants
     the time-bandwidth product is selected from rng.uniform(0.1, 0.5).
 
@@ -281,7 +283,22 @@ def fsk_modulator_baseband(
     elif len(modulated) < max_num_samples:
         modulated = pad_head_tail_to_length(modulated, max_num_samples)
 
-    return modulated
+    if not return_phy_truth:
+        return modulated
+
+    phy_truth: dict[str, object] = {
+        "phy_symbol_indices": symbol_nums.astype(np.int64),
+        "phy_symbols": const[symbol_nums].astype(np.float32),
+        "phy_bits": symbol_indices_to_bits(symbol_nums, constellation_size),
+        "phy_modulation_order": int(constellation_size),
+        "phy_bits_per_symbol": int(np.ceil(np.log2(constellation_size))),
+        "phy_samples_per_symbol_baseband": int(samples_per_symbol),
+        "phy_mod_index": float(mod_idx),
+        "phy_bt": bt,
+        "phy_gaussian_span": gaussian_span,
+        "phy_fsk_type": fsk_type,
+    }
+    return modulated, phy_truth
 
 
 def fsk_modulator(
@@ -292,7 +309,8 @@ def fsk_modulator(
     sample_rate: float,
     num_samples: int,
     rng: np.random.Generator | None = None,
-) -> np.ndarray:
+    return_phy_truth: bool = False,
+) -> np.ndarray | tuple[np.ndarray, dict[str, object]]:
     """FSK modulator.
 
     Args:
@@ -345,14 +363,26 @@ def fsk_modulator(
     )
 
     # Generate and resample signal
-    baseband_signal = fsk_modulator_baseband(
-        constellation_size,
-        fsk_type,
-        max_num_samples=max_num_samples,
-        oversampling_rate_nominal=oversampling_rate_nominal,
-        rng=rng,
-        params=params,
-    )
+    if return_phy_truth:
+        baseband_signal, phy_truth = fsk_modulator_baseband(
+            constellation_size,
+            fsk_type,
+            max_num_samples=max_num_samples,
+            oversampling_rate_nominal=oversampling_rate_nominal,
+            rng=rng,
+            params=params,
+            return_phy_truth=True,
+        )
+    else:
+        baseband_signal = fsk_modulator_baseband(
+            constellation_size,
+            fsk_type,
+            max_num_samples=max_num_samples,
+            oversampling_rate_nominal=oversampling_rate_nominal,
+            rng=rng,
+            params=params,
+        )
+        phy_truth = {}
 
     fsk_correct_bw = multistage_polyphase_resampler(baseband_signal, resample_rate_ideal)
     fsk_correct_bw *= 1 / resample_rate_ideal
@@ -360,7 +390,14 @@ def fsk_modulator(
     # Adjust signal length
     fsk_correct_bw = slice_head_tail_to_length(fsk_correct_bw, num_samples) if len(fsk_correct_bw) > num_samples else pad_head_tail_to_length(fsk_correct_bw, num_samples)
 
-    return fsk_correct_bw.astype(TorchSigComplexDataType)
+    waveform = fsk_correct_bw.astype(TorchSigComplexDataType)
+    if not return_phy_truth:
+        return waveform
+
+    effective_sps = float(samples_per_symbol * resample_rate_ideal)
+    phy_truth["phy_samples_per_symbol"] = effective_sps
+    phy_truth["phy_symbol_rate_hz"] = float(sample_rate / effective_sps)
+    return waveform, phy_truth
 
 
 class FSKSignalGenerator(BaseSignalGenerator):
@@ -417,6 +454,18 @@ class FSKSignalGenerator(BaseSignalGenerator):
         constellation_size = self["constellation_size"]
 
         # Generate signal
+        if should_include_phy_truth(self):
+            signal_data, phy_truth = fsk_modulator(
+                constellation_size,
+                fsk_type,
+                bandwidth=bandwidth,
+                sample_rate=sample_rate,
+                num_samples=num_iq_samples_signal,
+                rng=self.random_generator,
+                return_phy_truth=True,
+            )
+            return Signal(data=signal_data, center_freq=0, bandwidth=bandwidth, phy_cfo_hz=0.0, **phy_truth)
+
         signal_data = fsk_modulator(
             constellation_size,
             fsk_type,

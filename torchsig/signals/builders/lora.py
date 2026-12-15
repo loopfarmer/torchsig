@@ -24,6 +24,7 @@ from __future__ import annotations
 import numpy as np
 
 from torchsig.signals.builder import BaseSignalGenerator
+from torchsig.signals.phy_truth import should_include_phy_truth, symbol_indices_to_bits
 from torchsig.signals.signal_types import Signal
 from torchsig.utils.dsp import (
     TorchSigComplexDataType,
@@ -64,7 +65,9 @@ def build_lora_symbol_stream(
     sf: int,
     oversampling_rate_nominal: int,
     rng: np.random.Generator | None = None,
-) -> np.ndarray:
+    *,
+    return_symbols: bool = False,
+) -> np.ndarray | tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Builds a LoRa frame: preamble then random data chirps.
 
     Args:
@@ -72,9 +75,11 @@ def build_lora_symbol_stream(
         sf: Spreading factor (7-12).
         oversampling_rate_nominal: Samples per chip at baseband.
         rng: Random number generator.
+        return_symbols: Whether to also return payload and sync-word symbols.
 
     Returns:
-        np.ndarray: Complex baseband samples, length ≥ num_samples before trim.
+        np.ndarray: Complex baseband samples, length ≥ num_samples before trim, or
+            ``(iq, data_symbols, sync_word_symbols)`` when ``return_symbols=True``.
     """
     if rng is None:
         rng = np.random.default_rng()
@@ -97,7 +102,10 @@ def build_lora_symbol_stream(
     data_s = rng.integers(0, m, num_data_syms)
     data = np.concatenate([_upchirp(int(s), m, osr) for s in data_s])
 
-    return np.concatenate([preamble, data])
+    iq = np.concatenate([preamble, data])
+    if not return_symbols:
+        return iq
+    return iq, data_s.astype(np.int64), np.asarray(sync_s, dtype=np.int64)
 
 
 def lora_modulator_baseband(
@@ -105,7 +113,9 @@ def lora_modulator_baseband(
     max_num_samples: int,
     oversampling_rate_nominal: int,
     rng: np.random.Generator | None = None,
-) -> np.ndarray:
+    *,
+    return_phy_truth: bool = False,
+) -> np.ndarray | tuple[np.ndarray, dict[str, object]]:
     """LoRa CSS modulator at complex baseband.
 
     Args:
@@ -128,14 +138,40 @@ def lora_modulator_baseband(
     if rng is None:
         rng = np.random.default_rng()
 
-    iq = build_lora_symbol_stream(max_num_samples, sf, oversampling_rate_nominal, rng)
+    if return_phy_truth:
+        iq, data_s, sync_s = build_lora_symbol_stream(
+            max_num_samples,
+            sf,
+            oversampling_rate_nominal,
+            rng,
+            return_symbols=True,
+        )
+    else:
+        iq = build_lora_symbol_stream(max_num_samples, sf, oversampling_rate_nominal, rng)
+        data_s = np.empty(0, dtype=np.int64)
+        sync_s = np.empty(0, dtype=np.int64)
 
     if len(iq) > max_num_samples:
         iq = slice_tail_to_length(iq, max_num_samples)
     elif len(iq) < max_num_samples:
         iq = pad_head_tail_to_length(iq, max_num_samples)
 
-    return iq.astype(TorchSigComplexDataType)
+    waveform = iq.astype(TorchSigComplexDataType)
+    if not return_phy_truth:
+        return waveform
+
+    modulation_order = 2**sf
+    phy_truth: dict[str, object] = {
+        "phy_symbol_indices": data_s,
+        "phy_bits": symbol_indices_to_bits(data_s, modulation_order),
+        "phy_spreading_factor": int(sf),
+        "phy_modulation_order": int(modulation_order),
+        "phy_bits_per_symbol": int(sf),
+        "phy_sync_word_symbols": sync_s,
+        "phy_preamble_upchirps": int(LORA_PREAMBLE_UPCHIRPS),
+        "phy_samples_per_symbol": float(modulation_order * oversampling_rate_nominal),
+    }
+    return waveform, phy_truth
 
 
 def lora_modulator(
@@ -144,7 +180,9 @@ def lora_modulator(
     sample_rate: float,
     num_samples: int,
     rng: np.random.Generator | None = None,
-) -> np.ndarray:
+    *,
+    return_phy_truth: bool = False,
+) -> np.ndarray | tuple[np.ndarray, dict[str, object]]:
     """LoRa modulator: builds preamble + data chirps and resamples to bandwidth.
 
     Args:
@@ -178,12 +216,28 @@ def lora_modulator(
     resample_rate_ideal = oversampling_rate / oversampling_rate_nominal
     max_num_samples = max(oversampling_rate_nominal, int(np.floor(num_samples / resample_rate_ideal)))
 
-    baseband = lora_modulator_baseband(sf, max_num_samples, oversampling_rate_nominal, rng)
+    if return_phy_truth:
+        baseband, phy_truth = lora_modulator_baseband(
+            sf,
+            max_num_samples,
+            oversampling_rate_nominal,
+            rng,
+            return_phy_truth=True,
+        )
+    else:
+        baseband = lora_modulator_baseband(sf, max_num_samples, oversampling_rate_nominal, rng)
+        phy_truth = {}
     correct_bw = multistage_polyphase_resampler(baseband, resample_rate_ideal)
     correct_bw *= 1 / resample_rate_ideal
 
     correct_bw = slice_head_tail_to_length(correct_bw, num_samples) if len(correct_bw) > num_samples else pad_head_tail_to_length(correct_bw, num_samples)
-    return correct_bw.astype(TorchSigComplexDataType)
+    waveform = correct_bw.astype(TorchSigComplexDataType)
+    if not return_phy_truth:
+        return waveform
+
+    phy_truth["phy_samples_per_symbol"] = float((2**sf) * oversampling_rate_nominal * resample_rate_ideal)
+    phy_truth["phy_symbol_rate_hz"] = float(bandwidth / (2**sf))
+    return waveform, phy_truth
 
 
 class LoraSignalGenerator(BaseSignalGenerator):
@@ -234,6 +288,17 @@ class LoraSignalGenerator(BaseSignalGenerator):
             sf = int(self["sf"])
         except AttributeError:
             sf = int(self.random_generator.choice(LORA_SF_VALUES))
+
+        if should_include_phy_truth(self):
+            signal_data, phy_truth = lora_modulator(
+                sf,
+                bandwidth,
+                sample_rate,
+                num_iq_samples_signal,
+                self.random_generator,
+                return_phy_truth=True,
+            )
+            return Signal(data=signal_data, center_freq=0, bandwidth=bandwidth, phy_cfo_hz=0.0, **phy_truth)
 
         signal_data = lora_modulator(sf, bandwidth, sample_rate, num_iq_samples_signal, self.random_generator)
         return Signal(data=signal_data, center_freq=0, bandwidth=bandwidth)

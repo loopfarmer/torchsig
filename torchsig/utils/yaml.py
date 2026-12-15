@@ -11,6 +11,18 @@ if TYPE_CHECKING:
 __all__ = ["custom_representer", "dataset_from_yaml_dict", "dataset_metadata_to_yaml_dict", "load_config_from_yaml", "load_dataset_yaml", "save_dataset_yaml", "write_dict_to_yaml"]
 
 
+# Fixed order for the four benchmark splits. Preserve IDs across registry changes.
+_OPEN_SET_CLASSES_V1 = (
+    "ook", "4ask", "8ask", "16ask", "32ask", "64ask", "2fsk", "2gfsk", "2msk", "2gmsk", "4fsk",
+    "4gfsk", "4msk", "4gmsk", "8fsk", "8gfsk", "8msk", "8gmsk", "16fsk", "16gfsk", "16msk",
+    "16gmsk", "bpsk", "qpsk", "8psk", "16psk", "32psk", "64psk", "16qam", "32qam", "32qam_cross",
+    "64qam", "128qam_cross", "256qam", "512qam_cross", "1024qam", "16apsk", "32apsk", "ofdm-64",
+    "ofdm-128", "ofdm-256", "ofdm-512", "ofdm-1024", "fm", "am-dsb-sc", "am-dsb", "am-lsb",
+    "am-usb", "lfm-data", "chirpss", "tone", "lora", "80211a", "btle", "zigbee", "adsb-long",
+    "dvbs2", "gsm", "dmr", "p25", "adsb-short", "lfm-radar",
+)
+
+
 def _require(cond: bool, msg: str) -> None:
     # Error helper function
     if not cond:
@@ -87,6 +99,18 @@ def load_config_from_yaml(path: Path) -> "TorchSigDatasetConfig":
     }
     if "signals" in cfg:
         config_kwargs["experiment_config"] = load_experiment_config({"signals": cfg["signals"]})
+    if "signal_generators" in cfg:
+        sg = cfg["signal_generators"]
+        _require(
+            sg == "all" or (isinstance(sg, list) and len(sg) > 0 and all(isinstance(name, str) and name for name in sg)),
+            "signal_generators must be 'all' or a non-empty list of strings",
+        )
+        config_kwargs["signal_generators"] = list(sg) if isinstance(sg, list) else sg
+    if "open_set" in cfg:
+        _require(isinstance(cfg["open_set"], dict), "open_set must be a dict")
+        config_kwargs["open_set_metadata"] = dict(cfg["open_set"])
+        if cfg["open_set"].get("class_vocabulary") == "torchsig-openset-v1":
+            config_kwargs["dataset_metadata"]["class_vocabulary"] = list(_OPEN_SET_CLASSES_V1)
     return TorchSigDatasetConfig(**config_kwargs)
 
 
