@@ -267,3 +267,14 @@ def test_multi_emitter_fhss_generator_and_occlusion_flags() -> None:
     assert all(not h.occluded for h in emitter0_hops)
     assert all(h.occluded for h in emitter1_hops)
     assert len(sig.component_signals) == len([h for h in sig.hop_metadata if h.in_band])
+
+
+@pytest.mark.parametrize("plan", [[600_000], [0, -600_000], [float("nan")]])
+def test_explicit_plan_requires_in_band_channels(plan):
+    with pytest.raises(ValueError, match="frequency_plan"):
+        frequency_hopping_modulator(512, 1e6, 5e5, frequency_plan=plan)
+
+
+def test_plan_checks_full_modulated_bandwidth():
+    with pytest.raises(ValueError, match="allow_out_of_band_hops"):
+        frequency_hopping_modulator(512, 1e6, 5e5, hop_modulation="qpsk", hop_bandwidth=1e5, frequency_plan=[480_000])
