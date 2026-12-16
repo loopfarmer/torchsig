@@ -106,6 +106,7 @@ class GPSL1CAConfig:
     code_phase_chips: float = 0.0
     amplitude: float = 1.0
     use_valid_lnav: bool = True
+    emit_epoch_events: bool = True
     lnav_seed: int = 2026
 
     def __post_init__(self) -> None:
@@ -174,29 +175,30 @@ class GPSL1CAEmitter:
         iq = (float(self.config.amplitude) * code_vals * nav_vals * osc).astype(np.complex64)
 
         events: list[EventRecord] = []
-        ep_start = int(epoch_indices[0])
-        ep_end = int(epoch_indices[-1])
-        block_ticks = clock.sample_interval_to_ticks(start_sample, num_samples, self.native_sample_rate_hz)
-        for ep in range(ep_start, ep_end + 1):
-            s_begin = max(0.0, (float(ep * GPS_L1CA_CODE_LEN) - float(self.config.code_phase_chips)) * (self.native_sample_rate_hz / self._chip_rate_hz))
-            s_finish = max(s_begin + 1.0, (float((ep + 1) * GPS_L1CA_CODE_LEN) - float(self.config.code_phase_chips)) * (self.native_sample_rate_hz / self._chip_rate_hz))
-            i0 = max(start_sample, round(s_begin))
-            i1 = min(start_sample + num_samples, round(s_finish))
-            if i1 <= i0:
-                continue
-            ev_span = clock.sample_interval_to_ticks(i0, i1 - i0, self.native_sample_rate_hz)
-            events.append(
-                EventRecord(
-                    event_id=f"{self.emitter_id}_prn{self.config.prn}_ep{ep}",
-                    emitter_id=self.emitter_id,
-                    kind="gps_l1ca_epoch",
-                    start_tick=ev_span.start,
-                    stop_tick=ev_span.stop,
-                    partial_left=ev_span.start <= block_ticks.start and round(s_begin) < start_sample,
-                    partial_right=ev_span.stop >= block_ticks.stop and round(s_finish) > start_sample + num_samples,
-                    metadata={"prn": int(self.config.prn), "epoch_index": ep, "nav_bit_index": ep // 20},
+        if self.config.emit_epoch_events:
+            ep_start = int(epoch_indices[0])
+            ep_end = int(epoch_indices[-1])
+            block_ticks = clock.sample_interval_to_ticks(start_sample, num_samples, self.native_sample_rate_hz)
+            for ep in range(ep_start, ep_end + 1):
+                s_begin = max(0.0, (float(ep * GPS_L1CA_CODE_LEN) - float(self.config.code_phase_chips)) * (self.native_sample_rate_hz / self._chip_rate_hz))
+                s_finish = max(s_begin + 1.0, (float((ep + 1) * GPS_L1CA_CODE_LEN) - float(self.config.code_phase_chips)) * (self.native_sample_rate_hz / self._chip_rate_hz))
+                i0 = max(start_sample, round(s_begin))
+                i1 = min(start_sample + num_samples, round(s_finish))
+                if i1 <= i0:
+                    continue
+                ev_span = clock.sample_interval_to_ticks(i0, i1 - i0, self.native_sample_rate_hz)
+                events.append(
+                    EventRecord(
+                        event_id=f"{self.emitter_id}_prn{self.config.prn}_ep{ep}",
+                        emitter_id=self.emitter_id,
+                        kind="gps_l1ca_epoch",
+                        start_tick=ev_span.start,
+                        stop_tick=ev_span.stop,
+                        partial_left=ev_span.start <= block_ticks.start and round(s_begin) < start_sample,
+                        partial_right=ev_span.stop >= block_ticks.stop and round(s_finish) > start_sample + num_samples,
+                        metadata={"prn": int(self.config.prn), "epoch_index": ep, "nav_bit_index": ep // 20},
+                    )
                 )
-            )
 
         next_state = {"carrier_acc": carrier_acc.snapshot()}
         return iq, next_state, events

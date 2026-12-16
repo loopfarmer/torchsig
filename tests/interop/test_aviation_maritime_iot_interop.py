@@ -316,3 +316,59 @@ def test_nexus_th_docker_rtl433_decode(tmp_path: Path) -> None:
     assert int(rec["channel"]) == 2
     assert abs(float(rec["temperature_C"]) - 23.4) < 0.2
     assert int(rec["humidity"]) == 57
+
+
+@pytest.mark.skipif(not docker_available() or not image_available(), reason="Docker daemon or torchsig-interop image unavailable")
+def test_lora_docker_gr_lora_sdr_decode(tmp_path: Path) -> None:
+    """Verify LoRaCSSEmitter IQ is decoded externally by gr-lora_sdr (`lora_sdr_lora_rx`) inside Docker."""
+    bw = 125_000.0
+    oversample = 2
+    fs = bw * oversample
+    duration_s = 0.24
+    total_samples = round(duration_s * fs)
+    payload = b"TORCHSIG_LORA"
+    cfg = LoRaConfig(
+        payload=payload,
+        sf=7,
+        bw_hz=bw,
+        cr=2,
+        sync_word=0x12,
+        oversample=oversample,
+        burst_period_s=0.16,
+        center_freq_hz=LORA_CARRIER_HZ,
+        carrier_offset_hz=0.0,
+        amplitude=0.9,
+        noise_std=0.004,
+    )
+    sess_cfg = SessionConfig(
+        session_id="lora_docker",
+        seed=1603,
+        duration_s=duration_s,
+        emitters=(EmitterSpec("lora_dk", "iot.lora.css", LORA_CARRIER_HZ, fs),),
+        receivers=(ReceiverSpec("rx_0", LORA_CARRIER_HZ, fs),),
+    )
+    iq = SessionRenderer(sess_cfg, {"lora_dk": LoRaCSSEmitter("lora_dk", cfg)}).render_chunks("rx_0", total_samples, total_samples)[0].post_rx_iq
+    lead_noise = (0.004 / float(np.sqrt(2.0))) * (
+        np.random.default_rng(1).standard_normal(4_000) + 1j * np.random.default_rng(2).standard_normal(4_000)
+    ).astype(np.complex64)
+    padded = np.concatenate([lead_noise, iq, np.zeros(round(0.2 * fs), dtype=np.complex64)])
+    (tmp_path / "lora.cf32").write_bytes(padded.tobytes())
+
+    in_container = """
+from gnuradio import blocks, gr, lora_sdr
+
+tb = gr.top_block()
+src = blocks.file_source(gr.sizeof_gr_complex, "/workspace/lora.cf32", False)
+rx = lora_sdr.lora_sdr_lora_rx(868100000, 125000, 2, True, False, 255, 250000, 7, [0x12], False, 2, [True, True])
+snk = blocks.vector_sink_b()
+tb.connect(src, rx, snk)
+tb.run()
+decoded_bytes = bytes(snk.data())
+print("DECODED_BYTES:", decoded_bytes.decode("utf-8", "replace"))
+assert b"TORCHSIG_LORA" in decoded_bytes, f"Missing TORCHSIG_LORA in {decoded_bytes!r}"
+"""
+    (tmp_path / "run_lora_rx.py").write_text(in_container, encoding="utf-8")
+    res = run_in_interop_container(["python3", "/workspace/run_lora_rx.py"], workdir_mount=tmp_path)
+    assert res.returncode == 0, f"gr-lora_sdr failed: stdout={res.stdout}\nstderr={res.stderr}"
+    assert "TORCHSIG_LORA" in res.stdout
+    assert "CRC valid!" in res.stdout or "rx msg:" in res.stdout

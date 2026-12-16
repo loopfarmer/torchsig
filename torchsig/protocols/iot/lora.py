@@ -31,26 +31,36 @@ _SYN_D0 = 0b101
 _SYN_D1 = 0b111
 _SYN_D2 = 0b011
 _SYN_D3 = 0b110
-_MIN_HEADER_BYTES = 3
+_LFSR_POLY_MSB_MASK = 0xFF
+_MIN_HEADER_NIBBLES = 5
+_MAGIC_HEADER_CHECK = 0x1021
+_TWO_BYTES = 2
+_BITS_PER_BYTE = 8
 
 
 def _crc16_ccitt(data: bytes) -> int:
+    """Standard Semtech LoRa payload CRC-16."""
+    if not data:
+        return 0
+    if len(data) == 1:
+        return int(data[0])
     crc = 0x0000
-    for byte in data:
-        crc ^= int(byte) << 8
-        for _ in range(8):
-            crc = ((crc << 1) ^ 0x1021) & 0xFFFF if (crc & 0x8000) else (crc << 1) & 0xFFFF
-    return crc
+    for byte in data[:-_TWO_BYTES]:
+        for bit_idx in range(7, -1, -1):
+            bit = (int(byte) >> bit_idx) & 1
+            c15 = (crc >> 15) & 1
+            crc = ((crc << 1) ^ (_MAGIC_HEADER_CHECK if (c15 ^ bit) else 0)) & 0xFFFF
+    return crc ^ (int(data[-1]) | (int(data[-2]) << _BITS_PER_BYTE))
 
 
 def _whitening_bytes(length: int) -> bytes:
-    """Deterministic 9-bit LFSR whitening sequence."""
-    reg = 0x1FF
+    """Semtech SX127x 8-bit LFSR whitening sequence (`x^8 + x^6 + x^5 + x^4 + 1`, init `0xFF`)."""
+    reg = _LFSR_POLY_MSB_MASK
     out = bytearray(length)
     for idx in range(length):
-        out[idx] = reg & 0xFF
-        new_bit = ((reg >> 8) ^ (reg >> 4)) & 1
-        reg = ((reg << 1) | new_bit) & 0x1FF
+        out[idx] = reg
+        new_bit = ((reg >> 7) ^ (reg >> 5) ^ (reg >> 4) ^ (reg >> 3)) & 1
+        reg = ((reg << 1) | new_bit) & 0xFF
     return bytes(out)
 
 
@@ -67,81 +77,96 @@ def _gray_decode(val: int) -> int:
     return out
 
 
+def _header_nibbles(pay_len: int, cr: int, *, has_crc: bool = True) -> list[int]:
+    """Build Semtech 5-nibble explicit PHY header `[len_hi, len_lo, cr_crc, csum_hi, csum_lo]`."""
+    n0 = (pay_len >> 4) & 0xF
+    n1 = pay_len & 0xF
+    n2 = ((cr & 0x7) << 1) | (1 if has_crc else 0)
+    c4 = ((n0 >> 3) ^ (n0 >> 2) ^ (n0 >> 1) ^ n0) & 1
+    c3 = ((n0 >> 3) ^ (n1 >> 3) ^ (n1 >> 2) ^ (n1 >> 1) ^ n2) & 1
+    c2 = ((n0 >> 2) ^ (n1 >> 3) ^ n1 ^ (n2 >> 3) ^ (n2 >> 1)) & 1
+    c1 = ((n0 >> 1) ^ (n1 >> 2) ^ n1 ^ (n2 >> 2) ^ (n2 >> 1) ^ n2) & 1
+    c0 = (n0 ^ (n1 >> 1) ^ (n2 >> 3) ^ (n2 >> 2) ^ (n2 >> 1) ^ n2) & 1
+    return [n0, n1, n2, c4, (c3 << 3) | (c2 << 2) | (c1 << 1) | c0]
+
+
 def _hamming_encode_nibble(nibble: int, cr: int) -> int:
-    """Encode 4-bit nibble `[d0,d1,d2,d3]` into `4 + cr` bits (`cr` in 1..4)."""
+    """Encode 4-bit nibble using Semtech / `gr-lora_sdr` MSB-reversed Hamming `(4, 4+cr)`."""
     d0 = (nibble >> 0) & 1
     d1 = (nibble >> 1) & 1
     d2 = (nibble >> 2) & 1
     d3 = (nibble >> 3) & 1
+    rev4 = (d0 << 3) | (d1 << 2) | (d2 << 1) | d3
     p0 = d0 ^ d1 ^ d2
     p1 = d1 ^ d2 ^ d3
     p2 = d0 ^ d1 ^ d3
     p3 = d0 ^ d2 ^ d3
     p4 = d0 ^ d1 ^ d2 ^ d3
     if cr == 1:
-        return (nibble & 0xF) | (p4 << 4)
-    bits = [d0, d1, d2, d3, p0, p1, p2, p3][: 4 + cr]
-    code = 0
-    for idx, b in enumerate(bits):
-        code |= b << idx
-    return code
+        return (rev4 << 1) | p4
+    if cr == _TWO_BYTES:
+        return (rev4 << 2) | (p0 << 1) | p1
+    if cr == _CR_FEC_MIN:
+        return (rev4 << 3) | (p0 << 2) | (p1 << 1) | p2
+    return (rev4 << 4) | (p0 << 3) | (p1 << 2) | (p2 << 1) | p3
 
 
 def _hamming_decode_codeword(cw: int, cr: int) -> int:
-    """Decode `4 + cr` codeword back into 4-bit nibble (1-bit correction for `cr >= 3`)."""
-    if cr < _CR_FEC_MIN:
-        return cw & 0xF
-    d0 = (cw >> 0) & 1
-    d1 = (cw >> 1) & 1
-    d2 = (cw >> 2) & 1
-    d3 = (cw >> 3) & 1
-    p0 = (cw >> 4) & 1
-    p1 = (cw >> 5) & 1
-    p2 = (cw >> 6) & 1
-    s0 = p0 ^ d0 ^ d1 ^ d2
-    s1 = p1 ^ d1 ^ d2 ^ d3
-    s2 = p2 ^ d0 ^ d1 ^ d3
-    syn = (s2 << 2) | (s1 << 1) | s0
-    if syn == _SYN_D0:
-        d0 ^= 1
-    elif syn == _SYN_D1:
-        d1 ^= 1
-    elif syn == _SYN_D2:
-        d2 ^= 1
-    elif syn == _SYN_D3:
-        d3 ^= 1
+    """Decode `4 + cr` Semtech codeword back into 4-bit nibble (1-bit correction for `cr >= 3`)."""
+    d0 = (cw >> (cr + 3)) & 1
+    d1 = (cw >> (cr + 2)) & 1
+    d2 = (cw >> (cr + 1)) & 1
+    d3 = (cw >> cr) & 1
+    if cr >= _CR_FEC_MIN:
+        p0 = (cw >> (cr - 1)) & 1
+        p1 = (cw >> (cr - 2)) & 1
+        p2 = (cw >> (cr - 3)) & 1
+        s0 = p0 ^ d0 ^ d1 ^ d2
+        s1 = p1 ^ d1 ^ d2 ^ d3
+        s2 = p2 ^ d0 ^ d1 ^ d3
+        syn = (s2 << 2) | (s1 << 1) | s0
+        if syn == _SYN_D0:
+            d0 ^= 1
+        elif syn == _SYN_D1:
+            d1 ^= 1
+        elif syn == _SYN_D2:
+            d2 ^= 1
+        elif syn == _SYN_D3:
+            d3 ^= 1
     return (d3 << 3) | (d2 << 2) | (d1 << 1) | d0
 
 
-def _diagonal_interleave(codewords: list[int], sf_eff: int, rdd: int) -> list[int]:
-    """LoRa diagonal bit-interleaver mapping groups of `sf_eff` codewords to `rdd` symbols."""
+def _diagonal_interleave(codewords: list[int], sf_eff: int, rdd: int, *, is_header: bool = False) -> list[int]:
+    """Semtech / `gr-lora_sdr` diagonal bit-interleaver mapping `sf_eff` codewords to `rdd` symbols."""
     out_syms: list[int] = []
     for base in range(0, len(codewords), sf_eff):
-        block = codewords[base : base + sf_eff]
+        block = list(codewords[base : base + sf_eff])
         while len(block) < sf_eff:
             block.append(0)
-        for j in range(rdd):
+        for row_i in range(rdd):
             sym = 0
-            for i in range(sf_eff):
-                cw = block[(i + j) % sf_eff]
-                bit = (cw >> j) & 1
-                sym |= bit << i
+            for col_j in range(sf_eff):
+                bit = (block[col_j] >> (rdd - 1 - row_i)) & 1
+                sym |= bit << ((col_j - row_i) % sf_eff)
+            if is_header:
+                sym <<= 2
             out_syms.append(sym)
     return out_syms
 
 
-def _diagonal_deinterleave(syms: list[int], sf_eff: int, rdd: int) -> list[int]:
-    """Inverse LoRa diagonal interleaver recovering `4 + cr` codewords."""
+def _diagonal_deinterleave(syms: list[int], sf_eff: int, rdd: int, *, is_header: bool = False) -> list[int]:
+    """Inverse Semtech / `gr-lora_sdr` diagonal interleaver recovering `sf_eff` codewords per `rdd` symbols."""
     out_cws: list[int] = []
     for base in range(0, len(syms), rdd):
         block = syms[base : base + rdd]
         if len(block) < rdd:
             break
         cws = [0] * sf_eff
-        for i in range(sf_eff):
-            for j in range(rdd):
-                bit = (block[j] >> i) & 1
-                cws[(i + j) % sf_eff] |= bit << j
+        for row_i in range(rdd):
+            sym = (block[row_i] >> 2) if is_header else block[row_i]
+            for col_j in range(sf_eff):
+                bit = (sym >> ((col_j - row_i) % sf_eff)) & 1
+                cws[col_j] |= bit << (rdd - 1 - row_i)
         out_cws.extend(cws)
     return out_cws
 
@@ -153,10 +178,11 @@ def encode_lora_symbols(
     cr: int = 2,
     header_cr: int = 4,
 ) -> tuple[list[int], int]:
-    """Encode explicit-header LoRa packet into LoRa CSS symbol indices (`0 .. 2^SF - 1`).
+    """Encode explicit-header Semtech / `gr-lora_sdr` LoRa CSS symbol indices (`0 .. 2^SF - 1`).
 
-    Returns `(symbols, header_sym_count)` where the first `header_sym_count` symbols use
-    reduced-rate (`SF - 2`, `CR = 4/8`) protection and the remaining symbols use `(SF, CR)`.
+    Returns `(symbols, header_sym_count)` where the first `8` symbols form the reduced-rate
+    (`SF - 2`, `CR = 4/8`) explicit header block and the remaining symbols carry whitened payload
+    and CRC-16 at `(SF, CR)`.
     """
     if not (_SF_MIN <= sf <= _SF_MAX):
         raise ValueError(f"Unsupported spreading factor SF={sf}; expected 7..12")
@@ -165,31 +191,32 @@ def encode_lora_symbols(
     if len(payload) > _MAX_PAYLOAD_BYTES:
         raise ValueError("LoRa payload exceeds 250 bytes")
 
+    white = _whitening_bytes(len(payload))
+    whitened = bytes(a ^ b for a, b in zip(payload, white, strict=True))
     crc = _crc16_ccitt(payload)
-    body = bytes([len(payload), cr & 0x7]) + payload + crc.to_bytes(2, "big")
-    white = _whitening_bytes(len(body))
-    whitened = bytes(a ^ b for a, b in zip(body, white, strict=True))
 
-    # Header block: 4-byte robust header descriptor encoded with CR=4/8 & SF-2 so RX learns (len, cr)
-    hdr_bytes = bytes([len(payload), cr & 0x7, (len(payload) ^ (cr * 17)) & 0xFF])
-    hdr_nibbles: list[int] = []
-    for byte in hdr_bytes:
-        hdr_nibbles.append(byte & 0xF)
-        hdr_nibbles.append((byte >> 4) & 0xF)
-    hdr_cws = [_hamming_encode_nibble(n, header_cr) for n in hdr_nibbles]
-    hdr_sf = sf - 2
-    hdr_syms_raw = _diagonal_interleave(hdr_cws, hdr_sf, 4 + header_cr)
-    # Gray-map header symbols cleanly up to full 2^SF constellation (`* 4`)
-    hdr_syms = [(_gray_encode(s) << 2) & ((1 << sf) - 1) for s in hdr_syms_raw]
-
-    pay_nibbles: list[int] = []
+    nibs: list[int] = _header_nibbles(len(payload), cr, has_crc=True)
     for byte in whitened:
-        pay_nibbles.append(byte & 0xF)
-        pay_nibbles.append((byte >> 4) & 0xF)
-    pay_cws = [_hamming_encode_nibble(n, cr) for n in pay_nibbles]
-    pay_syms_raw = _diagonal_interleave(pay_cws, sf, 4 + cr)
-    pay_syms = [_gray_encode(s) for s in pay_syms_raw]
-    return hdr_syms + pay_syms, len(hdr_syms)
+        nibs.append(byte & 0xF)
+        nibs.append((byte >> 4) & 0xF)
+    nibs.extend([(crc >> 0) & 0xF, (crc >> 4) & 0xF, (crc >> 8) & 0xF, (crc >> 12) & 0xF])
+
+    hdr_sf = sf - 2
+    hdr_nibs = [nibs[idx] if idx < len(nibs) else 0 for idx in range(hdr_sf)]
+    hdr_cws = [_hamming_encode_nibble(nib, header_cr) for nib in hdr_nibs]
+    syms_int = _diagonal_interleave(hdr_cws, hdr_sf, 4 + header_cr, is_header=True)
+    n_hdr_syms = len(syms_int)
+
+    rem = list(nibs[hdr_sf:])
+    while len(rem) % sf != 0:
+        rem.append(0)
+    if rem:
+        pay_cws = [_hamming_encode_nibble(nib, cr) for nib in rem]
+        syms_int.extend(_diagonal_interleave(pay_cws, sf, 4 + cr, is_header=False))
+
+    n_fft = 1 << int(sf)
+    syms = [(_gray_decode(sym) + 1) % n_fft for sym in syms_int]
+    return syms, n_hdr_syms
 
 
 def _chirp_symbol(sym: int, *, n_fft: int, sps: int, down: bool = False) -> np.ndarray:
@@ -428,30 +455,33 @@ def decode_lora_frame(
         step = max(1, n_fft // 16)
         sync_word = ((round(sw0_bin / step) & 0xF) << 4) | (round(sw1_bin / step) & 0xF)
 
-        # Decode reduced-rate header symbols (`CR=4/8`, `sf_eff=sf-2`, 6 nibbles for 3 header bytes)
+        # Decode reduced-rate explicit header (`CR=4/8`, `sf_eff=sf-2`, `8` symbols)
         hdr_sf = sf - 2
-        n_hdr_syms = ((6 + hdr_sf - 1) // hdr_sf) * 8
+        n_hdr_syms = 8
         if pay_start + n_hdr_syms * sym_len > sig.size:
             continue
         hdr_raw: list[int] = []
         for s_i in range(n_hdr_syms):
             c0 = pay_start + s_i * sym_len
             pk, _ = _dechirp_bin(sig[c0 : c0 + sym_len], ref_down, n_fft, sps)
-            hdr_raw.append(_gray_decode((pk >> 2) & ((1 << hdr_sf) - 1)))
-        hdr_cws = _diagonal_deinterleave(hdr_raw, hdr_sf, 8)
-        hdr_nibbles = [_hamming_decode_codeword(cw, 4) for cw in hdr_cws]
-        hdr_bytes = bytes((hdr_nibbles[2 * i] & 0xF) | ((hdr_nibbles[2 * i + 1] & 0xF) << 4) for i in range(len(hdr_nibbles) // 2))
-        if len(hdr_bytes) < _MIN_HEADER_BYTES or hdr_bytes[2] != ((hdr_bytes[0] ^ (hdr_bytes[1] * 17)) & 0xFF):
+            hdr_raw.append(_gray_encode((pk - 1) % n_fft))
+        hdr_cws = _diagonal_deinterleave(hdr_raw, hdr_sf, 8, is_header=True)
+        hdr_nibs = [_hamming_decode_codeword(cw, 4) for cw in hdr_cws]
+        if len(hdr_nibs) < _MIN_HEADER_NIBBLES:
             continue
-        payload_len = int(hdr_bytes[0])
-        cr = int(hdr_bytes[1])
-        if not (_CR_MIN <= cr <= _CR_MAX):
+        payload_len = ((int(hdr_nibs[0]) & 0xF) << 4) | (int(hdr_nibs[1]) & 0xF)
+        cr = (int(hdr_nibs[2]) >> 1) & 0x7
+        has_crc = bool(int(hdr_nibs[2]) & 1)
+        if not (_CR_MIN <= cr <= _CR_MAX) or payload_len > _MAX_PAYLOAD_BYTES:
+            continue
+        expected_hdr = _header_nibbles(payload_len, cr, has_crc=has_crc)
+        if hdr_nibs[3] != expected_hdr[3] or hdr_nibs[4] != expected_hdr[4]:
             continue
 
-        # Compute number of coded payload symbols
-        total_body_bytes = 2 + payload_len + 2
-        n_cws = total_body_bytes * 2
-        n_blocks = (n_cws + sf - 1) // sf
+        # Recover all remaining nibbles (payload nibbles + 4 CRC nibbles when enabled)
+        total_nibs = _MIN_HEADER_NIBBLES + 2 * payload_len + (4 if has_crc else 0)
+        rem_nibs = max(0, total_nibs - hdr_sf)
+        n_blocks = (rem_nibs + sf - 1) // sf
         n_pay_syms = n_blocks * (4 + cr)
         data_start = pay_start + n_hdr_syms * sym_len
         if data_start + n_pay_syms * sym_len > sig.size:
@@ -460,17 +490,28 @@ def decode_lora_frame(
         for s_i in range(n_pay_syms):
             c0 = data_start + s_i * sym_len
             pk, _ = _dechirp_bin(sig[c0 : c0 + sym_len], ref_down, n_fft, sps)
-            pay_raw.append(_gray_decode(pk))
-        pay_cws = _diagonal_deinterleave(pay_raw, sf, 4 + cr)[:n_cws]
-        pay_nibbles = [_hamming_decode_codeword(cw, cr) for cw in pay_cws]
-        whitened = bytes((pay_nibbles[2 * i] & 0xF) | ((pay_nibbles[2 * i + 1] & 0xF) << 4) for i in range(total_body_bytes))
-        white = _whitening_bytes(total_body_bytes)
-        body = bytes(a ^ b for a, b in zip(whitened, white, strict=True))
-        rx_payload = body[2 : 2 + payload_len]
-        rx_crc = int.from_bytes(body[2 + payload_len : 4 + payload_len], "big")
-        calc_crc = _crc16_ccitt(rx_payload)
+            pay_raw.append(_gray_encode((pk - 1) % n_fft))
+        pay_cws = _diagonal_deinterleave(pay_raw, sf, 4 + cr, is_header=False)
+        all_nibs = hdr_nibs + [_hamming_decode_codeword(cw, cr) for cw in pay_cws]
+        data_nibs = all_nibs[_MIN_HEADER_NIBBLES:total_nibs]
+        whitened = bytes(
+            (data_nibs[2 * i] & 0xF) | ((data_nibs[2 * i + 1] & 0xF) << 4)
+            for i in range(payload_len)
+        )
+        white = _whitening_bytes(payload_len)
+        rx_payload = bytes(a ^ b for a, b in zip(whitened, white, strict=True))
         _ = ref_up
-        if rx_crc == calc_crc:
+        crc_ok = True
+        if has_crc:
+            crc_nibs = data_nibs[2 * payload_len : 2 * payload_len + 4]
+            rx_crc = (
+                (int(crc_nibs[0]) & 0xF)
+                | ((int(crc_nibs[1]) & 0xF) << 4)
+                | ((int(crc_nibs[2]) & 0xF) << 8)
+                | ((int(crc_nibs[3]) & 0xF) << 12)
+            )
+            crc_ok = rx_crc == _crc16_ccitt(rx_payload)
+        if crc_ok:
             results.append(
                 {
                     "sample_start": start,

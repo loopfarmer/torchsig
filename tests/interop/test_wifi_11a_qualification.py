@@ -58,16 +58,18 @@ def _decode_wifi_11a_ppdu(rx_iq: np.ndarray) -> dict[str, object] | None:  # noq
     """Independent IEEE 802.11a OFDM receiver reading complex baseband IQ without TX side info."""
     if rx_iq.size < 400:
         return None
-    # 1. Coarse energy + STF/LTF correlation sync for burst onset
-    mag2 = np.abs(rx_iq) ** 2
-    active = np.flatnonzero(mag2 > 0.05 * np.max(mag2))
+    # 1. Moving-average energy + LTF cross-correlation sync for burst onset
+    mag2 = np.abs(rx_iq.astype(np.complex128)) ** 2
+    ma32 = np.convolve(mag2, np.ones(32, dtype=np.float64) / 32.0, mode="same")
+    pk_ma = float(np.max(ma32))
+    active = np.flatnonzero(ma32 > 0.12 * pk_ma)
     if active.size == 0:
         return None
-    approx_start = max(0, int(active[0]) - 8)
+    approx_start = max(0, int(active[0]) - 24)
     ltf_ideal = build_ltf(WIFI_NUM_SUBCARRIERS).astype(np.complex128)
-    # Search around nominal LTF onset (approx_start + 160)
-    search_lo = max(0, approx_start + 130)
-    search_hi = min(rx_iq.size - 160, approx_start + 195)
+    # Search across STF+LTF onset region around burst start
+    search_lo = max(0, approx_start + 110)
+    search_hi = min(rx_iq.size - 160, approx_start + 215)
     best_idx = search_lo
     best_corr = -1.0
     for idx in range(search_lo, search_hi + 1):
@@ -77,7 +79,7 @@ def _decode_wifi_11a_ppdu(rx_iq: np.ndarray) -> dict[str, object] | None:  # noq
             best_idx = idx
     ltf_start = best_idx
 
-    # 2. Estimate residual CFO & per-subcarrier channel H[k] from two 64-sample LTF symbols
+    # 2. Estimate residual CFO & MMSE per-subcarrier channel equalizer H[k] from two 64-sample LTF symbols
     ltf1 = rx_iq[ltf_start + 32 : ltf_start + 96].astype(np.complex128)
     ltf2 = rx_iq[ltf_start + 96 : ltf_start + 160].astype(np.complex128)
     cfo_rad_per_samp = float(np.angle(np.vdot(ltf1, ltf2))) / 64.0
@@ -85,15 +87,19 @@ def _decode_wifi_11a_ppdu(rx_iq: np.ndarray) -> dict[str, object] | None:  # noq
 
     ltf1_c = rx_comp[ltf_start + 32 : ltf_start + 96]
     ltf2_c = rx_comp[ltf_start + 96 : ltf_start + 160]
-    y_ltf = 0.5 * (np.fft.fft(ltf1_c) + np.fft.fft(ltf2_c))
+    f_ltf1 = np.fft.fft(ltf1_c)
+    f_ltf2 = np.fft.fft(ltf2_c)
+    y_ltf = 0.5 * (f_ltf1 + f_ltf2)
+    sigma2 = max(1e-6, 0.25 * float(np.mean(np.abs(f_ltf1 - f_ltf2) ** 2)))
     ltf_freq_ref = np.fft.fft(ltf_ideal[32:96])
     h_est = np.ones(64, dtype=np.complex128)
     nz = np.abs(ltf_freq_ref) > 0.1
     h_est[nz] = y_ltf[nz] / ltf_freq_ref[nz]
+    mmse_denom = (np.abs(h_est) ** 2) + sigma2
 
     def _demod_symbol(sym_start: int, pilot_polarity: int) -> np.ndarray:
         time_body = rx_comp[sym_start + WIFI_CP_LEN : sym_start + 80]
-        freq_bins = np.fft.fft(time_body) / h_est
+        freq_bins = (np.fft.fft(time_body) * np.conj(h_est)) / mmse_denom
         # Fine residual CPE tracking from the 4 pilot tones
         pilot_obs = [freq_bins[k % 64] / (WIFI_PILOT_VALUES[k] * float(pilot_polarity)) for k in WIFI_PILOT_SUBCARRIERS]
         cpe = float(np.angle(np.sum(pilot_obs)))

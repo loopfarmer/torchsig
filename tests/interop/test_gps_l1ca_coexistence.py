@@ -182,6 +182,7 @@ def test_gps_l1ca_docker_gnss_sdr_acquisition_and_tracking(tmp_path: Path) -> No
         amplitude=1.0,
         native_sample_rate_hz=fs,
         center_freq_hz=GPS_L1_CARRIER_HZ,
+        emit_epoch_events=False,
     )
     sess_cfg = SessionConfig(
         session_id="gps_docker",
@@ -223,6 +224,6 @@ Observables.implementation=Hybrid_Observables
 PVT.implementation=RTKLIB_PVT
 """
     (tmp_path / "gnss.conf").write_text(conf, encoding="utf-8")
-    res = run_in_interop_container(["gnss-sdr", "--config_file=/workspace/gnss.conf"], workdir_mount=tmp_path)
+    res = run_in_interop_container(["gnss-sdr", "--keyboard=false", "--config_file=/workspace/gnss.conf"], workdir_mount=tmp_path)
     assert res.returncode == 0, f"gnss-sdr failed: stdout={res.stdout}\nstderr={res.stderr}"
     assert "Tracking of GPS L1 C/A signal started on channel 0 for satellite GPS PRN 01" in res.stdout

@@ -78,7 +78,33 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     pip3 install --no-cache-dir --break-system-packages pyais && \
     rm -rf /var/lib/apt/lists/*
 
-ENV PYTHONPATH="/usr/local/lib/python3/dist-packages:/usr/local/lib/python3.12/dist-packages:/usr/local/lib/python3.12/site-packages"
+RUN pip3 install --no-cache-dir --break-system-packages py3gpp==0.6.0 && \
+    git clone https://github.com/tapparelj/gr-lora_sdr.git /opt/gr-lora_sdr && \
+    cd /opt/gr-lora_sdr && \
+    git checkout 862746dd1cf635c9c8a4bfbaa2c3a0ec3a5306c9 && \
+    cmake -S /opt/gr-lora_sdr -B /opt/gr-lora_sdr/build -G Ninja \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_INSTALL_PREFIX=/usr/local && \
+    cmake --build /opt/gr-lora_sdr/build && \
+    cmake --install /opt/gr-lora_sdr/build && \
+    cd /tmp && \
+    rm -rf /opt/gr-lora_sdr && \
+    git clone https://github.com/muccc/gr-iridium.git /opt/gr-iridium && \
+    cd /opt/gr-iridium && \
+    git checkout a09b2546194a644bc756c6f25589ba8869c45433 && \
+    cmake -S /opt/gr-iridium -B /opt/gr-iridium/build -G Ninja \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_INSTALL_PREFIX=/usr/local && \
+    cmake --build /opt/gr-iridium/build && \
+    cmake --install /opt/gr-iridium/build && \
+    cd /tmp && \
+    rm -rf /opt/gr-iridium && \
+    git clone https://github.com/muccc/iridium-toolkit.git /opt/iridium-toolkit && \
+    cd /opt/iridium-toolkit && \
+    git checkout f32730ffb1efcf0f1a543602dafd38246d356016 && \
+    ldconfig
+
+ENV PYTHONPATH="/usr/local/lib/python3/dist-packages:/usr/local/lib/python3.12/dist-packages:/usr/local/lib/python3.12/site-packages:/opt/iridium-toolkit"
 
 WORKDIR /workspace
 CMD ["python3", "--version"]

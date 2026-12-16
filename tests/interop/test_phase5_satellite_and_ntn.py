@@ -2,10 +2,17 @@
 
 from __future__ import annotations
 
+import json
 import math
+from typing import TYPE_CHECKING
 
 import numpy as np
 import pytest
+
+from tests.interop.docker_runner import docker_available, image_available, run_in_interop_container
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 from torchsig.geo.channels.analytical import AnalyticalChannelProvider, PlanarReflector
 from torchsig.geo.channels.base import EndpointPose, SceneManifest
@@ -205,3 +212,153 @@ def test_nr_ssb_streaming_parity_and_pci_detection(n_id_1: int, n_id_2: int) -> 
     assert det["n_id_1"] == n_id_1
     assert det["pci"] == expected_pci
     assert det["sss_peak_to_median_db"] >= 12.0
+
+
+@pytest.mark.skipif(not docker_available() or not image_available(), reason="Docker daemon or torchsig-interop image unavailable")
+def test_iridium_docker_gr_iridium_extract(tmp_path: Path) -> None:
+    """Verify IridiumRingAlertEmitter IQ is detected and DQPSK-extracted by gr-iridium inside Docker."""
+    fs = 500_000.0
+    duration_s = 1.4
+    total_samples = round(duration_s * fs)
+    payload = b"TORCHSIG_IRIDIUM_RA_FRAME_0123456789ABCD"
+    cfg = IridiumRingAlertConfig(
+        beam_id=17,
+        payload=payload,
+        burst_period_s=0.20,
+        native_sample_rate_hz=fs,
+        center_freq_hz=IRIDIUM_RA_CARRIER_HZ,
+        carrier_offset_hz=0.0,
+        amplitude=0.9,
+        noise_std=0.005,
+    )
+    sess_cfg = SessionConfig(
+        session_id="iridium_docker",
+        seed=1514,
+        duration_s=duration_s,
+        emitters=(EmitterSpec("ir_dk", "satellite.iridium.ring_alert", IRIDIUM_RA_CARRIER_HZ, fs),),
+        receivers=(ReceiverSpec("rx_0", IRIDIUM_RA_CARRIER_HZ, fs),),
+    )
+    iq = SessionRenderer(sess_cfg, {"ir_dk": IridiumRingAlertEmitter("ir_dk", cfg)}).render_chunks("rx_0", total_samples, total_samples)[0].post_rx_iq
+    (tmp_path / "iridium.cf32").write_bytes(iq.tobytes())
+
+    res = run_in_interop_container(
+        ["iridium-extractor", "-o", "-f", "cf32_le", "-r", "500000", "-c", "1626270833", "/workspace/iridium.cf32"],
+        workdir_mount=tmp_path,
+    )
+    assert res.returncode == 0, f"iridium-extractor failed: stdout={res.stdout}\nstderr={res.stderr}"
+    raw_lines = [ln.strip() for ln in res.stdout.splitlines() if ln.strip().startswith("RAW:")]
+    min_bursts = 2
+    assert len(raw_lines) >= min_bursts, f"Too few RAW lines extracted: {res.stdout}\n{res.stderr}"
+    bitstream = raw_lines[0].split()[-1]
+    assert bitstream.startswith("001100000011000011110011")
+
+    # Invert gr-iridium DQPSK bitstream (`imap=[0,1,3,2]` as in iridium-toolkit bitsparser.de_dqpsk)
+    imap = (0, 1, 3, 2)
+    syms = [imap[int(bitstream[idx]) * 2 + int(bitstream[idx + 1])] for idx in range(0, len(bitstream) - 1, 2)]
+    for idx in range(1, len(syms)):
+        syms[idx] = (syms[idx - 1] + syms[idx]) % 4
+    assert syms[:12] == [0, 2, 2, 2, 2, 0, 0, 0, 2, 0, 0, 2]
+    data_syms = syms[12:]
+    raw_bytes = bytes(
+        (data_syms[4 * i] << 6) | (data_syms[4 * i + 1] << 4) | (data_syms[4 * i + 2] << 2) | data_syms[4 * i + 3]
+        for i in range(len(data_syms) // 4)
+    )
+    pay_len = raw_bytes[0]
+    assert raw_bytes[1 : 1 + pay_len] == payload
+
+
+@pytest.mark.skipif(not docker_available() or not image_available(), reason="Docker daemon or torchsig-interop image unavailable")
+def test_nr_ssb_docker_py3gpp_verify(tmp_path: Path) -> None:
+    """Verify NRSSBEmitter IQ matches 3GPP TS 38.211 PSS/SSS generated independently by py3gpp inside Docker."""
+    n_id_1 = 167
+    n_id_2 = 2
+    cfg = NRSSBConfig(
+        n_id_1=n_id_1,
+        n_id_2=n_id_2,
+        ssb_period_s=0.005,
+        center_freq_hz=NR_SSB_DEFAULT_CARRIER_HZ,
+        amplitude=0.9,
+        noise_std=0.005,
+    )
+    emitter = NRSSBEmitter("gnb_dk", cfg)
+    fs = emitter.native_sample_rate_hz
+    total_samples = round(0.006 * fs)
+    sess_cfg = SessionConfig(
+        session_id="nr_docker",
+        seed=1515,
+        duration_s=0.006,
+        emitters=(EmitterSpec("gnb_dk", "cellular.nr.ssb", NR_SSB_DEFAULT_CARRIER_HZ, fs),),
+        receivers=(ReceiverSpec("ue_0", NR_SSB_DEFAULT_CARRIER_HZ, fs),),
+    )
+    iq = SessionRenderer(sess_cfg, {"gnb_dk": emitter}).render_chunks("ue_0", total_samples, total_samples)[0].post_rx_iq
+    (tmp_path / "nr_ssb.cf32").write_bytes(iq.tobytes())
+
+    verify_py = """
+import json
+import numpy as np
+import py3gpp
+
+iq = np.fromfile("/workspace/nr_ssb.cf32", dtype=np.complex64).astype(np.complex128)
+n_fft = 256
+cp_other = 18
+sym_len = n_fft + cp_other
+n_sym = 4
+ssb_len = n_sym * sym_len
+active = 240
+first_sc = (n_fft - active) // 2
+k_pss = first_sc + np.arange(56, 56 + 127)
+k_sss = first_sc + np.arange(56, 56 + 127)
+
+# Locate best PSS (n_id_2 in 0..2) across frame
+ref_grid = np.zeros((3, n_fft), dtype=np.complex128)
+for nid2 in range(3):
+    ref_grid[nid2, k_pss] = py3gpp.nrPSS(nid2)
+ref_t = np.fft.ifft(np.fft.ifftshift(ref_grid, axes=1), axis=1)
+ref_sym = np.concatenate([ref_t[:, -cp_other:], ref_t], axis=1)
+
+best_nid2 = -1
+best_start = 0
+best_score = -1.0
+for s0 in range(0, max(1, iq.size - ssb_len), 16):
+    seg = iq[s0 + cp_other : s0 + sym_len]
+    for nid2 in range(3):
+        score = float(np.abs(np.vdot(ref_t[nid2], seg)))
+        if score > best_score:
+            best_score = score
+            best_nid2 = nid2
+            best_start = s0
+
+# Fine alignment around best_start
+fine_start = best_start
+best_fine = -1.0
+for s0 in range(max(0, best_start - 16), min(iq.size - ssb_len, best_start + 17)):
+    seg = iq[s0 + cp_other : s0 + sym_len]
+    score = float(np.abs(np.vdot(ref_t[best_nid2], seg)))
+    if score > best_fine:
+        best_fine = score
+        fine_start = s0
+
+sym0 = np.fft.fftshift(np.fft.fft(iq[fine_start + cp_other : fine_start + sym_len]))
+h_est = np.mean(sym0[k_pss] * np.conj(py3gpp.nrPSS(best_nid2)))
+sym2_t = iq[fine_start + 2 * sym_len + cp_other : fine_start + 3 * sym_len]
+sym2 = np.fft.fftshift(np.fft.fft(sym2_t)) * np.conj(h_est)
+sss_rx = sym2[k_sss]
+
+best_nid1 = -1
+best_sss = -1.0
+for nid1 in range(336):
+    cand = py3gpp.nrSSS(3 * nid1 + best_nid2)
+    sc = float(np.real(np.vdot(cand, sss_rx)))
+    if sc > best_sss:
+        best_sss = sc
+        best_nid1 = nid1
+
+print(json.dumps({"n_id_2": best_nid2, "n_id_1": best_nid1, "pci": 3 * best_nid1 + best_nid2}))
+"""
+    (tmp_path / "verify_nr.py").write_text(verify_py, encoding="utf-8")
+    res = run_in_interop_container(["python3", "/workspace/verify_nr.py"], workdir_mount=tmp_path)
+    assert res.returncode == 0, f"py3gpp verify failed: {res.stdout}\n{res.stderr}"
+    parsed = json.loads(res.stdout.strip().splitlines()[-1])
+    assert parsed["n_id_2"] == n_id_2
+    assert parsed["n_id_1"] == n_id_1
+    assert parsed["pci"] == 3 * n_id_1 + n_id_2

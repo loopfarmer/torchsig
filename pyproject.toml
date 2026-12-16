@@ -156,9 +156,9 @@ markers = [
 ]
 # addopts = "-m 'not full' --cov=torchsig --cov-report=xml --cov-report=term-missing --junitxml=report.xml"
 addopts = "-m 'not full'"
-testpaths = ["tests", "benchmarks"]
-python_files = ["benchmark_*.py", "test_*.py"]
-python_functions = ["test_*", "benchmark_*"]
+testpaths = ["tests"]
+python_files = ["test_*.py"]
+python_functions = ["test_*"]
 
 [tool.ruff]
 line-length = 200

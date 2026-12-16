@@ -4,13 +4,16 @@
 Verifies:
   1. All 4 real open-IQ captures in ``/Users/matthardy/deciderflow/data/open_iq_bench`` qualified
      into a SHA-256 verified ``CorpusManifest`` and checked via ``assert_no_split_leakage``.
-  2. All 6 containerized external RF decoders in ``torchsig-interop:24.04``:
+  2. All 9 containerized external RF decoders in ``torchsig-interop:24.04``:
        - FM Stereo + RDS -> ``redsea``
        - IEEE 802.11a/g OFDM -> GNU Radio ``gr-ieee802-11`` + ``tshark``
        - Mode-S / ADS-B 1090ES -> ``dump1090-mutability``
        - ITU-R M.1371 AIS GMSK -> ``pyais``
        - 433.92 MHz Nexus-TH OOK -> ``rtl_433``
        - GPS L1 C/A -> ``gnss-sdr``
+       - Coded LoRa CSS -> ``gr-lora_sdr``
+       - Iridium Ring Alert -> ``gr-iridium`` (`iridium-extractor` + `iridium-toolkit`)
+       - 5G NR SSB -> ``py3gpp``
   3. Phase 5 & Phase 6 pure-Python verified engines:
        - Coded LoRa CSS (`iot.lora.css`)
        - Iridium Ring Alert (`satellite.iridium.ring_alert`)
@@ -354,7 +357,7 @@ def _bench_gnss_sdr(tmp_dir: Path) -> dict[str, Any]:
     fs = 4_092_000.0
     duration_s = 1.25
     n_tot = round(duration_s * fs)
-    cfg = GPSL1CAConfig("gps_p7", prn=1, doppler_hz=1250.0, code_phase_chips=125.0, amplitude=1.0, native_sample_rate_hz=fs)
+    cfg = GPSL1CAConfig("gps_p7", prn=1, doppler_hz=1250.0, code_phase_chips=125.0, amplitude=1.0, native_sample_rate_hz=fs, emit_epoch_events=False)
     sc = SessionConfig("p7_gps", 7006, duration_s, (EmitterSpec("gps_p7", "gnss.gps.l1ca", GPS_L1_CARRIER_HZ, fs),), (ReceiverSpec("rx0", GPS_L1_CARRIER_HZ, fs),))
     iq = SessionRenderer(sc, {"gps_p7": GPSL1CAEmitter(cfg)}).render_chunks("rx0", n_tot, n_tot)[0].post_rx_iq.astype(np.complex128)
     rng = np.random.default_rng(7)
@@ -387,9 +390,117 @@ Observables.implementation=Hybrid_Observables
 PVT.implementation=RTKLIB_PVT
 """
     (tmp_dir / "gnss.conf").write_text(conf, encoding="utf-8")
-    res = run_in_interop_container(["gnss-sdr", "--config_file=/workspace/gnss.conf"], workdir_mount=tmp_dir)
+    res = run_in_interop_container(["gnss-sdr", "--keyboard=false", "--config_file=/workspace/gnss.conf"], workdir_mount=tmp_dir)
     passed = res.returncode == 0 and "Tracking of GPS L1 C/A signal started on channel 0 for satellite GPS PRN 01" in res.stdout
     return {"decoder": "gnss-sdr", "passed": passed, "wall_s": time.perf_counter() - t0, "details": {"prn": 1, "tracking_started": passed}}
+
+
+def _bench_gr_lora_sdr(tmp_dir: Path) -> dict[str, Any]:
+    t0 = time.perf_counter()
+    bw = 125_000.0
+    fs = 250_000.0
+    duration_s = 0.24
+    n_tot = round(duration_s * fs)
+    payload = b"TORCHSIG_LORA"
+    cfg = LoRaConfig(
+        payload=payload,
+        sf=7,
+        bw_hz=bw,
+        cr=2,
+        sync_word=0x12,
+        oversample=2,
+        burst_period_s=0.16,
+        center_freq_hz=LORA_CARRIER_HZ,
+        amplitude=0.9,
+        noise_std=0.004,
+    )
+    sc = SessionConfig("p7_lora_dk", 7010, duration_s, (EmitterSpec("l_dk", "iot.lora.css", LORA_CARRIER_HZ, fs),), (ReceiverSpec("rx0", LORA_CARRIER_HZ, fs),))
+    iq = SessionRenderer(sc, {"l_dk": LoRaCSSEmitter("l_dk", cfg)}).render_chunks("rx0", n_tot, n_tot)[0].post_rx_iq
+    rng = np.random.default_rng(7010)
+    lead = (0.004 / math.sqrt(2.0)) * (rng.standard_normal(4_000) + 1j * rng.standard_normal(4_000)).astype(np.complex64)
+    padded = np.concatenate([lead, iq, np.zeros(round(0.2 * fs), dtype=np.complex64)])
+    (tmp_dir / "lora.cf32").write_bytes(padded.tobytes())
+    script = """
+from gnuradio import blocks, gr, lora_sdr
+tb = gr.top_block()
+src = blocks.file_source(gr.sizeof_gr_complex, "/workspace/lora.cf32", False)
+rx = lora_sdr.lora_sdr_lora_rx(868100000, 125000, 2, True, False, 255, 250000, 7, [0x12], False, 2, [True, True])
+snk = blocks.vector_sink_b()
+tb.connect(src, rx, snk)
+tb.run()
+out = bytes(snk.data())
+print("DECODED_BYTES:", out.decode("utf-8", "replace"))
+assert b"TORCHSIG_LORA" in out
+"""
+    (tmp_dir / "run_lora.py").write_text(script, encoding="utf-8")
+    res = run_in_interop_container(["python3", "/workspace/run_lora.py"], workdir_mount=tmp_dir)
+    passed = res.returncode == 0 and "TORCHSIG_LORA" in res.stdout
+    return {"decoder": "gr-lora_sdr", "passed": passed, "wall_s": time.perf_counter() - t0, "details": {"crc_valid": "CRC valid!" in res.stdout, "payload_matched": passed}}
+
+
+def _bench_gr_iridium(tmp_dir: Path) -> dict[str, Any]:
+    t0 = time.perf_counter()
+    fs = 500_000.0
+    duration_s = 1.4
+    n_tot = round(duration_s * fs)
+    payload = b"TORCHSIG_IRIDIUM_RA_FRAME_0123456789ABCD"
+    cfg = IridiumRingAlertConfig(beam_id=17, payload=payload, burst_period_s=0.20, native_sample_rate_hz=fs, amplitude=0.9, noise_std=0.005)
+    sc = SessionConfig("p7_ir_dk", 7011, duration_s, (EmitterSpec("ir_dk", "satellite.iridium.ring_alert", IRIDIUM_RA_CARRIER_HZ, fs),), (ReceiverSpec("rx0", IRIDIUM_RA_CARRIER_HZ, fs),))
+    iq = SessionRenderer(sc, {"ir_dk": IridiumRingAlertEmitter("ir_dk", cfg)}).render_chunks("rx0", n_tot, n_tot)[0].post_rx_iq
+    (tmp_dir / "iridium.cf32").write_bytes(iq.tobytes())
+    res = run_in_interop_container(["iridium-extractor", "-o", "-f", "cf32_le", "-r", "500000", "-c", "1626270833", "/workspace/iridium.cf32"], workdir_mount=tmp_dir)
+    raw_lines = [ln.strip() for ln in res.stdout.splitlines() if ln.strip().startswith("RAW:")]
+    uw_ok = bool(raw_lines) and raw_lines[0].split()[-1].startswith("001100000011000011110011")
+    passed = res.returncode == 0 and len(raw_lines) >= 2 and uw_ok  # noqa: PLR2004
+    return {"decoder": "gr-iridium", "passed": passed, "wall_s": time.perf_counter() - t0, "details": {"raw_bursts": len(raw_lines), "uw_matched": uw_ok}}
+
+
+def _bench_py3gpp(tmp_dir: Path) -> dict[str, Any]:
+    t0 = time.perf_counter()
+    n_id_1, n_id_2 = 167, 2
+    em = NRSSBEmitter("gnb_p7", NRSSBConfig(n_id_1=n_id_1, n_id_2=n_id_2, ssb_period_s=0.005, amplitude=0.9, noise_std=0.005))
+    fs = em.native_sample_rate_hz
+    n_tot = round(0.006 * fs)
+    sc = SessionConfig("p7_nr_dk", 7012, 0.006, (EmitterSpec("gnb_p7", "cellular.nr.ssb", NR_SSB_DEFAULT_CARRIER_HZ, fs),), (ReceiverSpec("ue0", NR_SSB_DEFAULT_CARRIER_HZ, fs),))
+    iq = SessionRenderer(sc, {"gnb_p7": em}).render_chunks("ue0", n_tot, n_tot)[0].post_rx_iq
+    (tmp_dir / "nr.cf32").write_bytes(iq.tobytes())
+    script = """
+import json, numpy as np, py3gpp
+iq = np.fromfile("/workspace/nr.cf32", dtype=np.complex64).astype(np.complex128)
+n_fft, cp_other = 256, 18
+sym_len = n_fft + cp_other
+k_pss = 8 + np.arange(56, 56 + 127)
+ref_grid = np.zeros((3, n_fft), dtype=np.complex128)
+for nid2 in range(3):
+    ref_grid[nid2, k_pss] = py3gpp.nrPSS(nid2)
+ref_t = np.fft.ifft(np.fft.ifftshift(ref_grid, axes=1), axis=1)
+best_nid2, best_start, best_sc = -1, 0, -1.0
+for s0 in range(0, max(1, iq.size - 4 * sym_len), 16):
+    seg = iq[s0 + cp_other : s0 + sym_len]
+    for nid2 in range(3):
+        sc = float(np.abs(np.vdot(ref_t[nid2], seg)))
+        if sc > best_sc:
+            best_sc, best_nid2, best_start = sc, nid2, s0
+fine_start, best_f = best_start, -1.0
+for s0 in range(max(0, best_start - 16), min(iq.size - 4 * sym_len, best_start + 17)):
+    sc = float(np.abs(np.vdot(ref_t[best_nid2], iq[s0 + cp_other : s0 + sym_len])))
+    if sc > best_f:
+        best_f, fine_start = sc, s0
+sym0 = np.fft.fftshift(np.fft.fft(iq[fine_start + cp_other : fine_start + sym_len]))
+h_est = np.mean(sym0[k_pss] * np.conj(py3gpp.nrPSS(best_nid2)))
+sym2 = np.fft.fftshift(np.fft.fft(iq[fine_start + 2 * sym_len + cp_other : fine_start + 3 * sym_len])) * np.conj(h_est)
+sss_rx = sym2[k_pss]
+best_nid1 = max(range(336), key=lambda nid1: float(np.real(np.vdot(py3gpp.nrSSS(3 * nid1 + best_nid2), sss_rx))))
+print(json.dumps({"n_id_2": best_nid2, "n_id_1": best_nid1, "pci": 3 * best_nid1 + best_nid2}))
+"""
+    (tmp_dir / "verify_nr.py").write_text(script, encoding="utf-8")
+    res = run_in_interop_container(["python3", "/workspace/verify_nr.py"], workdir_mount=tmp_dir)
+    passed = False
+    details: dict[str, Any] = {"pci": -1}
+    if res.returncode == 0 and res.stdout.strip():
+        details = json.loads(res.stdout.strip().splitlines()[-1])
+        passed = details.get("pci") == 3 * n_id_1 + n_id_2
+    return {"decoder": "py3gpp", "passed": passed, "wall_s": time.perf_counter() - t0, "details": details}
 
 
 def _bench_pure_python_protocols() -> list[dict[str, Any]]:
@@ -459,12 +570,22 @@ def _render_md(report: dict[str, Any]) -> str:
 
 
 def main() -> int:
-    """Run Phase 7 Open-IQ qualification, all 6 Docker external decoders, and pure-Python protocol sweeps."""
+    """Run Phase 7 Open-IQ qualification, all 9 Docker external decoders, and pure-Python protocol sweeps."""
     if not docker_available() or not image_available():
         raise RuntimeError("Docker daemon and torchsig-interop:24.04 image are required for Phase 7 benchmark")
     corpus_summary = _qualify_open_iq_corpus()
     docker_results: list[dict[str, Any]] = []
-    for fn in (_bench_redsea, _bench_wifi, _bench_adsb, _bench_ais, _bench_rtl433, _bench_gnss_sdr):
+    for fn in (
+        _bench_redsea,
+        _bench_wifi,
+        _bench_adsb,
+        _bench_ais,
+        _bench_rtl433,
+        _bench_gnss_sdr,
+        _bench_gr_lora_sdr,
+        _bench_gr_iridium,
+        _bench_py3gpp,
+    ):
         with tempfile.TemporaryDirectory() as td:
             res = fn(Path(td))
             docker_results.append(res)

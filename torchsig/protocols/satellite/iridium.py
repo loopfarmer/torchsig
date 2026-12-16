@@ -22,12 +22,12 @@ __all__ = [
 IRIDIUM_RA_CARRIER_HZ = 1_626_270_833.0
 IRIDIUM_SYMBOL_RATE_HZ = 25_000.0
 IRIDIUM_RRC_ROLLOFF = 0.4
-_UW_SYMBOLS = np.array([1, 1, -1, 1, -1, -1, 1, -1, -1, -1, 1, 1], dtype=np.complex128)  # 12-symbol BPSK unique word
+_UW_SYMBOLS = np.array([1, -1, -1, -1, -1, 1, 1, 1, -1, 1, 1, -1], dtype=np.complex128)  # 12-symbol BPSK UW_DOWNLINK (0x789)
 _QPSK_MAP = (
-    (1.0 + 1.0j) / math.sqrt(2.0),
-    (-1.0 + 1.0j) / math.sqrt(2.0),
-    (1.0 - 1.0j) / math.sqrt(2.0),
-    (-1.0 - 1.0j) / math.sqrt(2.0),
+    1.0 + 0.0j,
+    0.0 - 1.0j,
+    -1.0 + 0.0j,
+    0.0 + 1.0j,
 )
 _QPSK_CONSTELLATION = np.asarray(_QPSK_MAP, dtype=np.complex128)
 _TAU_ZERO_EPS = 1e-12
