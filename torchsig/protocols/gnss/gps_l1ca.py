@@ -18,9 +18,12 @@ __all__ = [
     "GPS_L1CA_CHIP_RATE_HZ",
     "GPS_L1CA_CODE_LEN",
     "GPS_L1_CARRIER_HZ",
+    "GPSConstellationEmitter",
     "GPSL1CAConfig",
     "GPSL1CAEmitter",
     "acquire_gps_l1ca",
+    "build_lnav_subframe_1",
+    "encode_lnav_word_30",
     "generate_ca_code",
 ]
 
@@ -102,6 +105,7 @@ class GPSL1CAConfig:
     doppler_hz: float = 0.0
     code_phase_chips: float = 0.0
     amplitude: float = 1.0
+    use_valid_lnav: bool = True
     lnav_seed: int = 2026
 
     def __post_init__(self) -> None:
@@ -127,10 +131,14 @@ class GPSL1CAEmitter:
         self._chips = generate_ca_code(config.prn)
         # L1 carrier Doppler compresses/stretches the 1.023 Mchip/s code clock proportionally
         self._chip_rate_hz = GPS_L1CA_CHIP_RATE_HZ * (1.0 + float(config.doppler_hz) / GPS_L1_CARRIER_HZ)
-        # Build deterministic LNAV bit sequence prefixed by 0x8B TLM preamble
-        rng = np.random.default_rng(derive_seed(config.lnav_seed, "lnav", config.emitter_id, config.prn))
-        rest = rng.integers(0, 2, size=512, dtype=np.int64)
-        self._nav_bits = np.where(np.concatenate([np.asarray(_TLM_PREAMBLE, dtype=np.int64), rest]) == 0, 1.0, -1.0)
+        # Build deterministic LNAV bit sequence prefixed by valid parity-checked IS-GPS-200 Subframe 1
+        if config.use_valid_lnav:
+            sf_bits = build_lnav_subframe_1(tow_count=12345, prn=int(config.prn))
+            self._nav_bits = np.where(sf_bits == 0, 1.0, -1.0)
+        else:
+            rng = np.random.default_rng(derive_seed(config.lnav_seed, "lnav", config.emitter_id, config.prn))
+            rest = rng.integers(0, 2, size=512, dtype=np.int64)
+            self._nav_bits = np.where(np.concatenate([np.asarray(_TLM_PREAMBLE, dtype=np.int64), rest]) == 0, 1.0, -1.0)
 
     def initial_state(self, seed: int) -> dict[str, Any]:
         """Create zero-sample initial carrier-Doppler NCO and epoch state."""
@@ -249,3 +257,114 @@ def acquire_gps_l1ca(
         "peak_to_median_db": peak_to_med_db,
         "peak_value": best_peak,
     }
+
+
+def _solve_zero_parity_bits(data22: int, d29_prev: int, d30_prev: int) -> int:
+    """Solve bits 23..24 of a 24-bit LNAV source word so transmitted D29=0 and D30=0."""
+    for tail2 in range(4):
+        cand = ((int(data22) & 0x3FFFFF) << 2) | tail2
+        word = encode_lnav_word_30(cand, d29_prev=d29_prev, d30_prev=d30_prev)
+        if int(word[28]) == 0 and int(word[29]) == 0:
+            return cand
+    raise AssertionError("Failed to zero LNAV word bits 29..30")
+
+
+def encode_lnav_word_30(
+    data24: int,
+    *,
+    d29_prev: int = 0,
+    d30_prev: int = 0,
+) -> np.ndarray:
+    """Encode a 24-bit IS-GPS-200 LNAV source word into a 30-bit parity-checked transmitted word."""
+    d29_s = int(d29_prev) & 1
+    d30_s = int(d30_prev) & 1
+    # 1-indexed source bits d[1..24] where d[1] is MSB
+    d = [0, *(((int(data24) >> (23 - idx)) & 1) for idx in range(24))]
+    d25 = d29_s ^ d[1] ^ d[2] ^ d[3] ^ d[5] ^ d[6] ^ d[10] ^ d[11] ^ d[12] ^ d[13] ^ d[14] ^ d[17] ^ d[18] ^ d[20] ^ d[23]
+    d26 = d30_s ^ d[2] ^ d[3] ^ d[4] ^ d[6] ^ d[7] ^ d[11] ^ d[12] ^ d[13] ^ d[14] ^ d[15] ^ d[18] ^ d[19] ^ d[21] ^ d[24]
+    d27 = d29_s ^ d[1] ^ d[3] ^ d[4] ^ d[5] ^ d[7] ^ d[8] ^ d[12] ^ d[13] ^ d[14] ^ d[15] ^ d[16] ^ d[19] ^ d[20] ^ d[22]
+    d28 = d30_s ^ d[2] ^ d[4] ^ d[5] ^ d[6] ^ d[8] ^ d[9] ^ d[13] ^ d[14] ^ d[15] ^ d[16] ^ d[17] ^ d[20] ^ d[21] ^ d[23]
+    d29 = d30_s ^ d[1] ^ d[3] ^ d[5] ^ d[6] ^ d[7] ^ d[9] ^ d[10] ^ d[14] ^ d[15] ^ d[16] ^ d[17] ^ d[18] ^ d[21] ^ d[22] ^ d[24]
+    d30 = d29_s ^ d[3] ^ d[5] ^ d[6] ^ d[8] ^ d[9] ^ d[10] ^ d[11] ^ d[13] ^ d[15] ^ d[19] ^ d[22] ^ d[23] ^ d[24]
+    tx_data = [d[idx] ^ d30_s for idx in range(1, 25)]
+    return np.asarray([*tx_data, d25, d26, d27, d28, d29, d30], dtype=np.uint8)
+
+
+def build_lnav_subframe_1(*, tow_count: int = 12345, prn: int = 1, week_number: int = 2345) -> np.ndarray:
+    """Build a 300-bit IS-GPS-200 Subframe 1 (TLM + HOW + Words 3..10) with valid Hamming parity."""
+    words: list[np.ndarray] = []
+    # Word 1: TLM (8-bit preamble 0x8B, 14-bit TLM message, 2 reserved zeros)
+    w1_data24 = (0x8B << 16) | 0x0000
+    w1 = encode_lnav_word_30(w1_data24, d29_prev=0, d30_prev=0)
+    words.append(w1)
+
+    # Word 2: HOW (17-bit TOW truncated count, alert=0, anti-spoof=0, subframe_id=1, 2 parity-zero bits)
+    how22 = ((int(tow_count) & 0x1FFFF) << 5) | (0 << 4) | (0 << 3) | 1
+    w2_data24 = _solve_zero_parity_bits(how22, int(w1[28]), int(w1[29]))
+    w2 = encode_lnav_word_30(w2_data24, d29_prev=int(w1[28]), d30_prev=int(w1[29]))
+    words.append(w2)
+
+    # Words 3..9: Subframe 1 clock/health parameters
+    d29, d30 = int(w2[28]), int(w2[29])
+    w3_data24 = ((int(week_number) & 0x3FF) << 14) | (1 << 12) | (0 << 8) | ((int(prn) & 0x3F) << 2)
+    payload_words = [
+        w3_data24,
+        0x120000,
+        0x000000,
+        0x000000,
+        0x000000,
+        ((int(prn) & 0xFF) << 16) | 0x0400,
+        0x000000,
+    ]
+    for data24 in payload_words:
+        w = encode_lnav_word_30(data24, d29_prev=d29, d30_prev=d30)
+        words.append(w)
+        d29, d30 = int(w[28]), int(w[29])
+
+    # Word 10: parity-zeroing trailer so next subframe TLM starts with D29*=0, D30*=0
+    w10_data24 = _solve_zero_parity_bits(0x000000, d29, d30)
+    words.append(encode_lnav_word_30(w10_data24, d29_prev=d29, d30_prev=d30))
+    return np.concatenate(words)
+
+
+class GPSConstellationEmitter:
+    """Coherent multi-SV GPS L1 C/A constellation combiner implementing ``StatefulEmitter``."""
+
+    def __init__(
+        self,
+        emitter_id: str,
+        satellites: Sequence[GPSL1CAConfig],
+    ) -> None:
+        if not satellites:
+            raise ValueError("GPSConstellationEmitter requires at least one satellite")
+        self.emitter_id = str(emitter_id)
+        self._sats = [GPSL1CAEmitter(cfg) for cfg in satellites]
+        self.native_sample_rate_hz = float(self._sats[0].native_sample_rate_hz)
+        self.center_freq_hz = float(self._sats[0].center_freq_hz)
+        for sat in self._sats[1:]:
+            if not math.isclose(sat.native_sample_rate_hz, self.native_sample_rate_hz, rel_tol=0.0, abs_tol=1e-6):
+                raise ValueError("All constellation satellites must share native_sample_rate_hz")
+            if not math.isclose(sat.center_freq_hz, self.center_freq_hz, rel_tol=0.0, abs_tol=1e-6):
+                raise ValueError("All constellation satellites must share center_freq_hz")
+
+    def initial_state(self, seed: int) -> dict[str, Any]:
+        """Build per-SV initial states."""
+        return {"sat_states": [sat.initial_state(seed) for sat in self._sats]}
+
+    def render_block(
+        self,
+        start_sample: int,
+        num_samples: int,
+        state: dict[str, Any],
+        clock: SessionClock,
+    ) -> tuple[np.ndarray, dict[str, Any], list[EventRecord]]:
+        """Render coherent sum of all GPS L1 C/A satellites over ``[start_sample, start_sample + num_samples)``."""
+        acc = np.zeros(num_samples, dtype=np.complex128)
+        next_states: list[dict[str, Any]] = []
+        events: list[EventRecord] = []
+        for sat, st in zip(self._sats, state["sat_states"], strict=True):
+            iq_s, st_next, evs = sat.render_block(start_sample, num_samples, st, clock)
+            acc += iq_s.astype(np.complex128)
+            next_states.append(st_next)
+            events.extend(evs)
+        return acc.astype(np.complex64), {"sat_states": next_states}, events

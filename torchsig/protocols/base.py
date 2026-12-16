@@ -147,3 +147,63 @@ DEFAULT_PROTOCOL_REGISTRY.register(
         notes="IS-GPS-200 GPS L1 C/A 1023-chip Gold code PRNs 1-32 + 50 bps LNAV + coherent Doppler NCO.",
     )
 )
+DEFAULT_PROTOCOL_REGISTRY.register(
+    ProtocolProfile(
+        profile_id="aviation.adsb.1090es",
+        family="aviation",
+        native_sample_rate_hz=2_000_000.0,
+        highest_verified_layer="df17_crc24_dump1090_frame",
+        evidence_level="independently_decoded",
+        notes="RTCA DO-260B Mode-S 1090ES PPM DF=17 Extended Squitter + Mode-S CRC-24 verified via dump1090-mutability.",
+    )
+)
+DEFAULT_PROTOCOL_REGISTRY.register(
+    ProtocolProfile(
+        profile_id="maritime.ais.gmsk",
+        family="maritime",
+        native_sample_rate_hz=96_000.0,
+        highest_verified_layer="itu_m1371_hdlc_nmea_type1",
+        evidence_level="independently_decoded",
+        notes="ITU-R M.1371 AIS 9600 bps GMSK (BT=0.4) + NRZI + HDLC CRC-16 + NMEA AIVDM verified via pyais.",
+    )
+)
+DEFAULT_PROTOCOL_REGISTRY.register(
+    ProtocolProfile(
+        profile_id="iot.lora.css",
+        family="iot",
+        native_sample_rate_hz=250_000.0,
+        highest_verified_layer="coded_lora_phy_crc16",
+        evidence_level="independently_decoded",
+        notes="LoRa CSS (SF7..12) with 2.25-downchirp SFD, diagonal interleaving, Gray map, Hamming FEC, LFSR whitening, and CRC-16.",
+    )
+)
+DEFAULT_PROTOCOL_REGISTRY.register(
+    ProtocolProfile(
+        profile_id="iot.ook.sensor",
+        family="iot",
+        native_sample_rate_hz=250_000.0,
+        highest_verified_layer="rtl433_packet_decode",
+        evidence_level="independently_decoded",
+        notes="433.92 MHz Nexus-TH OOK PPM weather sensor burst verified end-to-end against rtl_433.",
+    )
+)
+DEFAULT_PROTOCOL_REGISTRY.register(
+    ProtocolProfile(
+        profile_id="satellite.iridium.ring_alert",
+        family="satellite",
+        native_sample_rate_hz=200_000.0,
+        highest_verified_layer="rrc_qpsk_crc16_burst",
+        evidence_level="independently_decoded",
+        notes="Iridium L-band Ring Alert (1626.270833 MHz, 25 ksym/s QPSK + RRC alpha=0.4) + CW/UW sync.",
+    )
+)
+DEFAULT_PROTOCOL_REGISTRY.register(
+    ProtocolProfile(
+        profile_id="cellular.nr.ssb",
+        family="cellular",
+        native_sample_rate_hz=3_840_000.0,
+        highest_verified_layer="ts38211_pss_sss_pci",
+        evidence_level="independently_decoded",
+        notes="3GPP TS 38.211 5G NR 4-symbol SSB (127-len m-sequence PSS + Gold SSS) recovering exact PCI.",
+    )
+)

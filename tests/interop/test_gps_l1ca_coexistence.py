@@ -3,18 +3,27 @@
 from __future__ import annotations
 
 import math
+from typing import TYPE_CHECKING
 
 import numpy as np
+import pytest
 
+from tests.interop.docker_runner import docker_available, image_available, run_in_interop_container
 from torchsig.protocols.base import DEFAULT_PROTOCOL_REGISTRY
 from torchsig.protocols.gnss.gps_l1ca import (
     GPS_L1_CARRIER_HZ,
+    GPSConstellationEmitter,
     GPSL1CAConfig,
     GPSL1CAEmitter,
     acquire_gps_l1ca,
+    build_lnav_subframe_1,
+    encode_lnav_word_30,
     generate_ca_bits,
     generate_ca_code,
 )
+
+if TYPE_CHECKING:
+    from pathlib import Path
 from torchsig.receivers.chain import ReceiverChain, ReceiverConfig
 from torchsig.receivers.power import dbm_to_watts
 from torchsig.sessions.engine import SessionRenderer
@@ -122,3 +131,98 @@ def test_gps_l1ca_streaming_parity_acquisition_and_blocker_desensitization() -> 
     assert out_jammed.agc_gain_db_mean < out_clean.agc_gain_db_mean - 30.0
     acq_jammed = acquire_gps_l1ca(out_jammed.iq, fs, prn=1, coherent_ms=5)
     assert acq_jammed["peak_to_median_db"] < acq_clean["peak_to_median_db"] - 4.0
+
+
+def test_gps_lnav_parity_and_constellation_multi_prn_acquisition() -> None:
+    """Verify IS-GPS-200 LNAV Hamming parity word encoding and multi-PRN constellation combining."""
+    sf1 = build_lnav_subframe_1(tow_count=12345, prn=1)
+    assert sf1.size == 300
+    # TLM preamble 0x8B with D30*=0 must appear literally in bits 0..7
+    assert sf1[:8].tolist() == [1, 0, 0, 0, 1, 0, 1, 1]
+    # HOW (word 2) & word 10 zero bits 29..30 cleanly
+    assert int(sf1[58]) == 0
+    assert int(sf1[59]) == 0
+    assert int(sf1[298]) == 0
+    assert int(sf1[299]) == 0
+    w_check = encode_lnav_word_30(0x8B0000, d29_prev=0, d30_prev=0)
+    assert w_check.size == 30
+
+    fs = 4_092_000.0
+    total_samples = 24_552  # 6 ms
+    sat1 = GPSL1CAConfig("sv1", prn=1, doppler_hz=1250.0, code_phase_chips=120.0, amplitude=1.0, native_sample_rate_hz=fs)
+    sat5 = GPSL1CAConfig("sv5", prn=5, doppler_hz=-1750.0, code_phase_chips=450.0, amplitude=0.9, native_sample_rate_hz=fs)
+    constellation = GPSConstellationEmitter("gps_const", (sat1, sat5))
+    sess_cfg = SessionConfig(
+        session_id="gps_constellation",
+        seed=502,
+        duration_s=total_samples / fs,
+        emitters=(EmitterSpec("gps_const", "gnss.gps.l1ca", GPS_L1_CARRIER_HZ, fs),),
+        receivers=(ReceiverSpec("rx_0", GPS_L1_CARRIER_HZ, fs),),
+    )
+    iq = SessionRenderer(sess_cfg, {"gps_const": constellation}).render_chunks("rx_0", total_samples, total_samples)[0].post_rx_iq
+    acq1 = acquire_gps_l1ca(iq, fs, prn=1, coherent_ms=5)
+    acq5 = acquire_gps_l1ca(iq, fs, prn=5, coherent_ms=5)
+    assert abs(acq1["doppler_hz"] - 1250.0) <= 250.0
+    assert abs(acq5["doppler_hz"] - (-1750.0)) <= 250.0
+    assert acq1["peak_to_median_db"] >= 14.0
+    assert acq5["peak_to_median_db"] >= 14.0
+
+
+@pytest.mark.skipif(not docker_available() or not image_available(), reason="Docker daemon or torchsig-interop image unavailable")
+def test_gps_l1ca_docker_gnss_sdr_acquisition_and_tracking(tmp_path: Path) -> None:
+    """Verify GPSL1CAEmitter IQ is acquired and tracked externally by gnss-sdr 0.0.19 inside Docker."""
+    fs = 4_092_000.0
+    duration_s = 1.25
+    total_samples = round(duration_s * fs)
+    cfg = GPSL1CAConfig(
+        emitter_id="gps_dk",
+        prn=1,
+        doppler_hz=1250.0,
+        code_phase_chips=125.0,
+        amplitude=1.0,
+        native_sample_rate_hz=fs,
+        center_freq_hz=GPS_L1_CARRIER_HZ,
+    )
+    sess_cfg = SessionConfig(
+        session_id="gps_docker",
+        seed=1501,
+        duration_s=duration_s,
+        emitters=(EmitterSpec("gps_dk", "gnss.gps.l1ca", GPS_L1_CARRIER_HZ, fs),),
+        receivers=(ReceiverSpec("rx_0", GPS_L1_CARRIER_HZ, fs),),
+    )
+    renderer = SessionRenderer(sess_cfg, {"gps_dk": GPSL1CAEmitter(cfg)})
+    iq = renderer.render_chunks("rx_0", total_samples, total_samples)[0].post_rx_iq.astype(np.complex128)
+    rng = np.random.default_rng(7)
+    draws = rng.standard_normal((iq.size, 2))
+    noisy = (iq + 0.35 * (draws[:, 0] + 1j * draws[:, 1])).astype(np.complex64)
+    (tmp_path / "gps.cf32").write_bytes(noisy.tobytes())
+
+    conf = """[GNSS-SDR]
+GNSS-SDR.internal_fs_sps=4092000
+SignalSource.implementation=File_Signal_Source
+SignalSource.filename=/workspace/gps.cf32
+SignalSource.item_type=gr_complex
+SignalSource.sampling_frequency=4092000
+SignalSource.repeat=false
+SignalConditioner.implementation=Pass_Through
+Channels_1C.count=1
+Channels.in_acquisition=1
+Channel0.satellite=1
+Acquisition_1C.implementation=GPS_L1_CA_PCPS_Acquisition
+Acquisition_1C.item_type=gr_complex
+Acquisition_1C.coherent_integration_time_ms=1
+Acquisition_1C.threshold=0.008
+Acquisition_1C.doppler_max=5000
+Acquisition_1C.doppler_step=250
+Tracking_1C.implementation=GPS_L1_CA_DLL_PLL_Tracking
+Tracking_1C.item_type=gr_complex
+Tracking_1C.pll_bw_hz=40.0
+Tracking_1C.dll_bw_hz=2.0
+TelemetryDecoder_1C.implementation=GPS_L1_CA_Telemetry_Decoder
+Observables.implementation=Hybrid_Observables
+PVT.implementation=RTKLIB_PVT
+"""
+    (tmp_path / "gnss.conf").write_text(conf, encoding="utf-8")
+    res = run_in_interop_container(["gnss-sdr", "--config_file=/workspace/gnss.conf"], workdir_mount=tmp_path)
+    assert res.returncode == 0, f"gnss-sdr failed: stdout={res.stdout}\nstderr={res.stderr}"
+    assert "Tracking of GPS L1 C/A signal started on channel 0 for satellite GPS PRN 01" in res.stdout

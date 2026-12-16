@@ -7,9 +7,14 @@ from typing import TYPE_CHECKING, Any
 from torchsig._lazy import lazy_dir, lazy_getattr
 
 if TYPE_CHECKING:
+    from . import aviation as aviation
     from . import base as base
     from . import broadcast as broadcast
+    from . import cellular as cellular
     from . import gnss as gnss
+    from . import iot as iot
+    from . import maritime as maritime
+    from . import satellite as satellite
     from . import wifi as wifi
     from .base import EvidenceReport as EvidenceReport
     from .base import FrameEvent as FrameEvent
@@ -18,9 +23,14 @@ if TYPE_CHECKING:
     from .base import StackTrace as StackTrace
 
 _EXPORTS = {
+    "aviation": ("torchsig.protocols.aviation", None),
     "base": ("torchsig.protocols.base", None),
     "broadcast": ("torchsig.protocols.broadcast", None),
+    "cellular": ("torchsig.protocols.cellular", None),
     "gnss": ("torchsig.protocols.gnss", None),
+    "iot": ("torchsig.protocols.iot", None),
+    "maritime": ("torchsig.protocols.maritime", None),
+    "satellite": ("torchsig.protocols.satellite", None),
     "wifi": ("torchsig.protocols.wifi", None),
     "EvidenceReport": ("torchsig.protocols.base", "EvidenceReport"),
     "FrameEvent": ("torchsig.protocols.base", "FrameEvent"),

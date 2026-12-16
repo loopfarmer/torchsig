@@ -1,0 +1,66 @@
+name: Interop & Physical Matrix
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+  schedule:
+    - cron: "0 6 * * 1"
+
+jobs:
+  core-sessions-and-lint:
+    name: Core Sessions, Protocols & Lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install package and dev dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]" pytest ruff
+      - name: Ruff lint check
+        run: |
+          ruff check torchsig/protocols torchsig/geo/channels torchsig/sessions torchsig/content tests/interop scripts/run_phase4_first_release_benchmark.py scripts/run_phase7_multi_service_benchmark.py
+      - name: Run core sessions, content, geo, and pure-Python protocol interop tests
+        run: |
+          pytest -q tests/test_imports.py tests/content/ tests/sessions/ tests/geo/test_channels_and_receiver.py tests/geo/test_coordinate_system_enu.py tests/geo/test_portable_scenes_and_materials.py tests/interop/ -k "not docker and not sionna"
+
+  docker-external-interop:
+    name: Docker Containerized External Decoders
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build torchsig-interop:24.04 container image
+        run: |
+          docker build -f docker/interop.Dockerfile -t torchsig-interop:24.04 .
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install TorchSIG core deps
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]" pytest
+      - name: Run containerized external decoder interop tests
+        run: |
+          pytest -q tests/interop/ -k "docker"
+
+  sionna-rt-reference:
+    name: Sionna RT & Orbital NTN Reference
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'sionna-rt')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install TorchSIG + Sionna RT CPU dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]" pytest sionna
+      - name: Verify Sionna RT terrestrial & orbital NTN excess paths
+        run: |
+          pytest -q tests/geo/test_sionna_rt_reference.py tests/interop/test_phase5_satellite_and_ntn.py -k sionna

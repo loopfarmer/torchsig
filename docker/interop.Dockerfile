@@ -70,6 +70,14 @@ RUN git clone --branch maint-3.10 https://github.com/bastibl/gr-ieee802-11.git /
     ldconfig && \
     rm -rf /opt/gr-ieee802-11
 
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        dump1090-mutability \
+        gnss-sdr \
+        python3-pip \
+        rtl-433 && \
+    pip3 install --no-cache-dir --break-system-packages pyais && \
+    rm -rf /var/lib/apt/lists/*
+
 ENV PYTHONPATH="/usr/local/lib/python3/dist-packages:/usr/local/lib/python3.12/dist-packages:/usr/local/lib/python3.12/site-packages"
 
 WORKDIR /workspace

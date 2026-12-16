@@ -1,5 +1,5 @@
 {
-  "generated_utc": "2026-12-16T02:15:46.351069+00:00",
+  "generated_utc": "2026-12-16T13:27:04.961020+00:00",
   "backend_mode": "sionna_rt_2.2.1",
   "sionna_cache_hit_rate": 1.0,
   "episode": {
@@ -9,7 +9,7 @@
     "attachment_sha256": "167743edbf7a3a1c746fcc1f64c58c6c9aa0e38ed40a1285d1ff7c89f289a2b8"
   },
   "cost_controls": {
-    "median_seek_latency_ms": 9.141,
+    "median_seek_latency_ms": 9.23,
     "bytes_per_0p5s_session": 1632371,
     "peak_traced_mb": 38.75
   },
@@ -40,8 +40,8 @@
             "audio_rms": 0.1562
           },
           "diff_delay_ns": 90.197,
-          "wall_s": 0.8,
-          "rf_s_per_wall_s": 4.0
+          "wall_s": 1.081,
+          "rf_s_per_wall_s": 2.96
         },
         "wifi": {
           "rx0": {
@@ -67,7 +67,7 @@
             "sha256_recovered": true
           },
           "diff_delay_ns": 90.197,
-          "wall_s": 0.186,
+          "wall_s": 0.179,
           "rf_s_per_wall_s": 0.003
         }
       },
@@ -96,8 +96,8 @@
             "audio_rms": 0.1563
           },
           "diff_delay_ns": 90.197,
-          "wall_s": 0.802,
-          "rf_s_per_wall_s": 3.992
+          "wall_s": 0.789,
+          "rf_s_per_wall_s": 4.057
         },
         "wifi": {
           "rx0": {
@@ -123,7 +123,7 @@
             "sha256_recovered": true
           },
           "diff_delay_ns": 90.197,
-          "wall_s": 0.186,
+          "wall_s": 0.177,
           "rf_s_per_wall_s": 0.003
         }
       }
@@ -154,8 +154,8 @@
             "audio_rms": 0.1562
           },
           "diff_delay_ns": 106.301,
-          "wall_s": 1.272,
-          "rf_s_per_wall_s": 2.515
+          "wall_s": 1.264,
+          "rf_s_per_wall_s": 2.532
         },
         "wifi": {
           "rx0": {
@@ -181,7 +181,7 @@
             "sha256_recovered": true
           },
           "diff_delay_ns": 106.301,
-          "wall_s": 0.188,
+          "wall_s": 0.19,
           "rf_s_per_wall_s": 0.003
         }
       },
@@ -210,8 +210,8 @@
             "audio_rms": 0.1563
           },
           "diff_delay_ns": 106.301,
-          "wall_s": 1.229,
-          "rf_s_per_wall_s": 2.604
+          "wall_s": 1.211,
+          "rf_s_per_wall_s": 2.643
         },
         "wifi": {
           "rx0": {
@@ -237,7 +237,7 @@
             "sha256_recovered": true
           },
           "diff_delay_ns": 106.301,
-          "wall_s": 0.19,
+          "wall_s": 0.186,
           "rf_s_per_wall_s": 0.003
         }
       }
@@ -268,8 +268,8 @@
             "audio_rms": 0.1562
           },
           "diff_delay_ns": 273.457,
-          "wall_s": 1.3,
-          "rf_s_per_wall_s": 2.462
+          "wall_s": 1.267,
+          "rf_s_per_wall_s": 2.525
         },
         "wifi": {
           "rx0": {
@@ -288,15 +288,15 @@
             "rx_power_dbm": -89.63,
             "snr_db": 6.33,
             "delay_spread_ns": 1.56,
-            "beacon_ok": true,
-            "fcs_ok_packets": 3,
+            "beacon_ok": false,
+            "fcs_ok_packets": 2,
             "total_packets": 3,
-            "per": 0.0,
+            "per": 0.3333,
             "sha256_recovered": true
           },
           "diff_delay_ns": 273.457,
-          "wall_s": 0.19,
-          "rf_s_per_wall_s": 0.003
+          "wall_s": 0.161,
+          "rf_s_per_wall_s": 0.004
         }
       },
       "snr_matched": {
@@ -324,8 +324,8 @@
             "audio_rms": 0.1563
           },
           "diff_delay_ns": 273.457,
-          "wall_s": 1.294,
-          "rf_s_per_wall_s": 2.474
+          "wall_s": 1.292,
+          "rf_s_per_wall_s": 2.477
         },
         "wifi": {
           "rx0": {
@@ -351,7 +351,7 @@
             "sha256_recovered": true
           },
           "diff_delay_ns": 273.457,
-          "wall_s": 0.192,
+          "wall_s": 0.194,
           "rf_s_per_wall_s": 0.003
         }
       }
@@ -382,8 +382,8 @@
             "audio_rms": 0.1562
           },
           "diff_delay_ns": 106.301,
-          "wall_s": 6.644,
-          "rf_s_per_wall_s": 0.482
+          "wall_s": 6.883,
+          "rf_s_per_wall_s": 0.465
         },
         "wifi": {
           "rx0": {
@@ -438,8 +438,8 @@
             "audio_rms": 0.1569
           },
           "diff_delay_ns": 106.301,
-          "wall_s": 6.729,
-          "rf_s_per_wall_s": 0.476
+          "wall_s": 6.66,
+          "rf_s_per_wall_s": 0.48
         },
         "wifi": {
           "rx0": {
@@ -465,7 +465,7 @@
             "sha256_recovered": true
           },
           "diff_delay_ns": 106.301,
-          "wall_s": 0.238,
+          "wall_s": 0.236,
           "rf_s_per_wall_s": 0.003
         }
       }
@@ -496,8 +496,8 @@
             "audio_rms": 0.1562
           },
           "diff_delay_ns": 106.46,
-          "wall_s": 1.504,
-          "rf_s_per_wall_s": 2.128
+          "wall_s": 1.446,
+          "rf_s_per_wall_s": 2.213
         },
         "wifi": {
           "rx0": {
@@ -523,7 +523,7 @@
             "sha256_recovered": true
           },
           "diff_delay_ns": 7.803,
-          "wall_s": 0.196,
+          "wall_s": 0.194,
           "rf_s_per_wall_s": 0.003
         }
       },
@@ -552,8 +552,8 @@
             "audio_rms": 0.1578
           },
           "diff_delay_ns": 106.46,
-          "wall_s": 1.489,
-          "rf_s_per_wall_s": 2.149
+          "wall_s": 1.486,
+          "rf_s_per_wall_s": 2.153
         },
         "wifi": {
           "rx0": {
@@ -562,9 +562,9 @@
             "snr_db": 22.0,
             "delay_spread_ns": 4.36,
             "beacon_ok": false,
-            "fcs_ok_packets": 0,
+            "fcs_ok_packets": 1,
             "total_packets": 3,
-            "per": 1.0,
+            "per": 0.6667,
             "sha256_recovered": false
           },
           "rx1": {
@@ -579,8 +579,8 @@
             "sha256_recovered": true
           },
           "diff_delay_ns": 7.803,
-          "wall_s": 0.109,
-          "rf_s_per_wall_s": 0.006
+          "wall_s": 0.115,
+          "rf_s_per_wall_s": 0.005
         }
       }
     }
