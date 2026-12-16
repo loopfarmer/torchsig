@@ -8,6 +8,7 @@ from torchsig._lazy import lazy_dir, lazy_getattr
 
 if TYPE_CHECKING:
     from . import corpus_manifest as corpus_manifest
+    from . import episodes as episodes
     from . import sources as sources
     from . import split_audit as split_audit
     from .corpus_manifest import CalibrationMeta as CalibrationMeta
@@ -15,6 +16,14 @@ if TYPE_CHECKING:
     from .corpus_manifest import CorpusAssetEntry as CorpusAssetEntry
     from .corpus_manifest import CorpusManifest as CorpusManifest
     from .corpus_manifest import EvidenceLevel as EvidenceLevel
+    from .episodes import CONTENT_EPISODE_V1_SCHEMA as CONTENT_EPISODE_V1_SCHEMA
+    from .episodes import EpisodeAudioArtifact as EpisodeAudioArtifact
+    from .episodes import EpisodeAudioCache as EpisodeAudioCache
+    from .episodes import LocalLLMEpisodeAdapter as LocalLLMEpisodeAdapter
+    from .episodes import SeededTemplateEpisodeGenerator as SeededTemplateEpisodeGenerator
+    from .episodes import TurnTiming as TurnTiming
+    from .episodes import build_structured_episode_request as build_structured_episode_request
+    from .episodes import validate_episode_payload as validate_episode_payload
     from .sources import BytePayloadSource as BytePayloadSource
     from .sources import ContentEpisode as ContentEpisode
     from .sources import FormantSpeechProgramSource as FormantSpeechProgramSource
@@ -30,6 +39,7 @@ if TYPE_CHECKING:
 
 _EXPORTS = {
     "corpus_manifest": ("torchsig.content.corpus_manifest", None),
+    "episodes": ("torchsig.content.episodes", None),
     "sources": ("torchsig.content.sources", None),
     "split_audit": ("torchsig.content.split_audit", None),
     "CalibrationMeta": ("torchsig.content.corpus_manifest", "CalibrationMeta"),
@@ -37,6 +47,14 @@ _EXPORTS = {
     "CorpusAssetEntry": ("torchsig.content.corpus_manifest", "CorpusAssetEntry"),
     "CorpusManifest": ("torchsig.content.corpus_manifest", "CorpusManifest"),
     "EvidenceLevel": ("torchsig.content.corpus_manifest", "EvidenceLevel"),
+    "CONTENT_EPISODE_V1_SCHEMA": ("torchsig.content.episodes", "CONTENT_EPISODE_V1_SCHEMA"),
+    "EpisodeAudioArtifact": ("torchsig.content.episodes", "EpisodeAudioArtifact"),
+    "EpisodeAudioCache": ("torchsig.content.episodes", "EpisodeAudioCache"),
+    "LocalLLMEpisodeAdapter": ("torchsig.content.episodes", "LocalLLMEpisodeAdapter"),
+    "SeededTemplateEpisodeGenerator": ("torchsig.content.episodes", "SeededTemplateEpisodeGenerator"),
+    "TurnTiming": ("torchsig.content.episodes", "TurnTiming"),
+    "build_structured_episode_request": ("torchsig.content.episodes", "build_structured_episode_request"),
+    "validate_episode_payload": ("torchsig.content.episodes", "validate_episode_payload"),
     "BytePayloadSource": ("torchsig.content.sources", "BytePayloadSource"),
     "ContentEpisode": ("torchsig.content.sources", "ContentEpisode"),
     "FormantSpeechProgramSource": ("torchsig.content.sources", "FormantSpeechProgramSource"),

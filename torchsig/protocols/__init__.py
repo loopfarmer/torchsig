@@ -9,6 +9,7 @@ from torchsig._lazy import lazy_dir, lazy_getattr
 if TYPE_CHECKING:
     from . import base as base
     from . import broadcast as broadcast
+    from . import gnss as gnss
     from . import wifi as wifi
     from .base import EvidenceReport as EvidenceReport
     from .base import FrameEvent as FrameEvent
@@ -19,6 +20,7 @@ if TYPE_CHECKING:
 _EXPORTS = {
     "base": ("torchsig.protocols.base", None),
     "broadcast": ("torchsig.protocols.broadcast", None),
+    "gnss": ("torchsig.protocols.gnss", None),
     "wifi": ("torchsig.protocols.wifi", None),
     "EvidenceReport": ("torchsig.protocols.base", "EvidenceReport"),
     "FrameEvent": ("torchsig.protocols.base", "FrameEvent"),

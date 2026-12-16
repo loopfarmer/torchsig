@@ -137,3 +137,13 @@ for _am_mode in ("dsb", "dsb-sc", "usb", "lsb"):
             notes=f"Continuous stateful AM ({_am_mode.upper()}) with matched causal Hilbert/delay filtering.",
         )
     )
+DEFAULT_PROTOCOL_REGISTRY.register(
+    ProtocolProfile(
+        profile_id="gnss.gps.l1ca",
+        family="gnss",
+        native_sample_rate_hz=4_092_000.0,
+        highest_verified_layer="lnav_epoch_code_phase",
+        evidence_level="independently_decoded",
+        notes="IS-GPS-200 GPS L1 C/A 1023-chip Gold code PRNs 1-32 + 50 bps LNAV + coherent Doppler NCO.",
+    )
+)
