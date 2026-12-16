@@ -12,7 +12,25 @@ __all__ = [
     "StatefulFIRFilter",
     "StatefulIIRFilter",
     "StatefulRationalResampler",
+    "apply_sfo_ppm",
 ]
+
+
+def apply_sfo_ppm(arr: np.ndarray, sfo_ppm: float) -> np.ndarray:
+    """Apply small continuous sample-clock offset (ppm) via Kaiser-windowed sinc interpolation."""
+    n = arr.size
+    if n == 0 or abs(float(sfo_ppm)) <= 0.0:
+        return arr
+    t_out = np.arange(n, dtype=np.float64) / (1.0 + float(sfo_ppm) * 1e-6)
+    half = 8
+    k = np.arange(-half, half + 1, dtype=np.float64)
+    center = np.floor(t_out).astype(np.int64)
+    frac = (t_out - center)[:, None] - k[None, :]
+    win = np.i0(6.5 * np.sqrt(np.maximum(0.0, 1.0 - (frac / (half + 1.0)) ** 2))) / np.i0(6.5)
+    weights = np.sinc(frac) * win
+    weights /= np.sum(weights, axis=1, keepdims=True)
+    idx = np.clip(center[:, None] + k[None, :].astype(np.int64), 0, n - 1)
+    return np.sum(arr[idx] * weights, axis=1)
 
 
 class StatefulFIRFilter:
@@ -267,6 +285,11 @@ class StatefulRationalResampler:
         self._history = np.zeros(self._hist_len, dtype=np.complex128)
         self._global_in_idx = 0
         self._next_m = 0
+
+    @property
+    def input_cursor(self) -> int:
+        """Current consumed input sample index."""
+        return int(self._global_in_idx)
 
     def reset(self) -> None:
         """Reset history buffer and phase indices."""

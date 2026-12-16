@@ -15,17 +15,23 @@ from torchsig.protocols.gnss.gps_l1ca import (
     GPSConstellationEmitter,
     GPSL1CAConfig,
     GPSL1CAEmitter,
+    LNAVEphemeris,
     acquire_gps_l1ca,
+    build_gps_scenario_constellation,
     build_lnav_subframe_1,
+    build_lnav_subframes,
+    compute_sv_ecef_and_clock,
     encode_lnav_word_30,
     generate_ca_bits,
     generate_ca_code,
+    llh_to_ecef_m,
 )
 
 if TYPE_CHECKING:
     from pathlib import Path
 from torchsig.receivers.chain import ReceiverChain, ReceiverConfig
 from torchsig.receivers.power import dbm_to_watts
+from torchsig.sessions.clock import SessionClock
 from torchsig.sessions.engine import SessionRenderer
 from torchsig.sessions.ledger import EffectKind, EffectLedger
 from torchsig.sessions.schemas import EmitterSpec, ReceiverSpec, SessionConfig
@@ -119,9 +125,8 @@ def test_gps_l1ca_streaming_parity_acquisition_and_blocker_desensitization() -> 
     assert abs(acq_clean["doppler_hz"] - true_doppler) <= 250.0
     assert acq_clean["peak_to_median_db"] >= 14.0
 
-    # Inject a strong +500 kHz adjacent-channel blocker (-15 dBm, 110 dB stronger than GNSS!)
-    t = np.arange(total_samples, dtype=np.float64) / fs
-    blocker = math.sqrt(dbm_to_watts(-15.0)) * np.exp(2j * np.pi * 500_000.0 * t)
+    # Inject a strong +500 kHz adjacent-channel blocker (-15 dBm, 110 dB stronger than GNSS; shifted once by ReceiverChain)
+    blocker = math.sqrt(dbm_to_watts(-15.0)) * np.ones(total_samples, dtype=np.complex128)
     rx_jammed = ReceiverChain(rx_clean_cfg)
     out_jammed = rx_jammed.process_components(
         {"gps_sv1": weak_gps, "blocker": blocker},
@@ -227,3 +232,139 @@ PVT.implementation=RTKLIB_PVT
     res = run_in_interop_container(["gnss-sdr", "--keyboard=false", "--config_file=/workspace/gnss.conf"], workdir_mount=tmp_path)
     assert res.returncode == 0, f"gnss-sdr failed: stdout={res.stdout}\nstderr={res.stderr}"
     assert "Tracking of GPS L1 C/A signal started on channel 0 for satellite GPS PRN 01" in res.stdout
+
+
+def test_gps_lnav_5subframe_and_keplerian_constellation() -> None:
+    """Verify full 5-subframe IS-GPS-200 LNAV encoding and 6-SV Keplerian sky geometry."""
+    eph = LNAVEphemeris(prn=1, week_number=2345, toc_s=74080.0, toe_s=74080.0).quantized()
+    master = build_lnav_subframes(eph, tow_6s_start=12345)
+    assert master.size == 1500
+    for sf_idx in range(5):
+        sf = master[sf_idx * 300 : (sf_idx + 1) * 300]
+        assert sf[:8].tolist() == [1, 0, 0, 0, 1, 0, 1, 1]
+        assert int(sf[58]) == 0
+        assert int(sf[59]) == 0
+        assert int(sf[298]) == 0
+        assert int(sf[299]) == 0
+        sf_id = (int(sf[49]) << 2) | (int(sf[50]) << 1) | int(sf[51])
+        assert sf_id == sf_idx + 1
+
+    const, rx_ecef = build_gps_scenario_constellation(sample_rate_hz=2_048_000.0)
+    assert len(const._sats) == 6
+    iq, _, _ = const.render_block(0, 12_288, const.initial_state(1), SessionClock(2_048_000))
+    for prn in (1, 3, 6, 11, 17, 24):
+        acq = acquire_gps_l1ca(iq, 2_048_000.0, prn=prn, coherent_ms=5)
+        assert acq["peak_to_median_db"] >= 20.0
+    # Verify observer ENU dot product positive (all SVs above horizon)
+    rx_v = np.asarray(rx_ecef, dtype=np.float64)
+    for s in const._sats:
+        assert s._ephem is not None
+        r_sv, _ = compute_sv_ecef_and_clock(s._ephem, 74070.0)
+        assert float(np.dot(r_sv - rx_v, rx_v)) > 0.0
+
+
+@pytest.mark.skipif(not docker_available() or not image_available(), reason="Docker daemon or torchsig-interop image unavailable")
+def test_gps_l1ca_docker_gnss_sdr_pvt_position_fix(tmp_path: Path) -> None:
+    """Verify multi-SV Keplerian + 5-subframe LNAV stream yields <= 10 m RTKLIB PVT fix in gnss-sdr."""
+    import json
+    import re
+
+    fs = 2_048_000.0
+    duration_s = 40.0
+    rx_llh = (37.422, -122.084, 30.0)
+    prns = (1, 3, 6, 11, 17, 24)
+    # Start 17.0 s before SF1 boundary (74070.0 s) so all 6 channels lock bit-sync before SF1->SF2->SF3
+    const, rx_ecef = build_gps_scenario_constellation(
+        rx_llh_deg=rx_llh,
+        t0_gps_s=74053.0,
+        prns=prns,
+        sample_rate_hz=fs,
+        amplitude=1.0,
+    )
+    st = const.initial_state(2026)
+    clock = SessionClock(round(fs))
+    rng = np.random.default_rng(777)
+    chunk_s = 1.0
+    chunk_n = round(chunk_s * fs)
+    n_chunks = round(duration_s / chunk_s)
+    dat_path = tmp_path / "gps_pvt.cf32"
+    with dat_path.open("wb") as fh:
+        for c_i in range(n_chunks):
+            iq_blk, st, _ = const.render_block(c_i * chunk_n, chunk_n, st, clock)
+            draws = rng.standard_normal((chunk_n, 2))
+            noisy = (iq_blk.astype(np.complex128) + 0.35 * (draws[:, 0] + 1j * draws[:, 1])).astype(np.complex64)
+            fh.write(noisy.tobytes())
+
+    ch_cfg = "\n".join(f"Channel{i}.satellite={prn}" for i, prn in enumerate(prns))
+    conf = f"""[GNSS-SDR]
+GNSS-SDR.internal_fs_sps=2048000
+SignalSource.implementation=File_Signal_Source
+SignalSource.filename=/workspace/gps_pvt.cf32
+SignalSource.item_type=gr_complex
+SignalSource.sampling_frequency=2048000
+SignalSource.repeat=false
+SignalConditioner.implementation=Pass_Through
+Channels_1C.count={len(prns)}
+Channels.in_acquisition=1
+{ch_cfg}
+Acquisition_1C.implementation=GPS_L1_CA_PCPS_Acquisition
+Acquisition_1C.item_type=gr_complex
+Acquisition_1C.coherent_integration_time_ms=1
+Acquisition_1C.threshold=0.015
+Acquisition_1C.doppler_max=5000
+Acquisition_1C.doppler_step=125
+Tracking_1C.implementation=GPS_L1_CA_DLL_PLL_Tracking
+Tracking_1C.item_type=gr_complex
+Tracking_1C.pll_bw_hz=30.0
+Tracking_1C.dll_bw_hz=1.0
+TelemetryDecoder_1C.implementation=GPS_L1_CA_Telemetry_Decoder
+Observables.implementation=Hybrid_Observables
+PVT.implementation=RTKLIB_PVT
+PVT.positioning_mode=Single
+PVT.iono_model=OFF
+PVT.trop_model=OFF
+PVT.output_rate_ms=500
+PVT.display_rate_ms=500
+PVT.flag_nmea_tty_port=false
+PVT.flag_rtcm_server=false
+PVT.flag_rtcm_tty_port=false
+PVT.nmea_dump_filename=nmea.txt
+PVT.geojson_output_enabled=true
+PVT.geojson_output_path=/workspace
+PVT.geojson_rate_ms=500
+"""
+    (tmp_path / "gnss_pvt.conf").write_text(conf, encoding="utf-8")
+    res = run_in_interop_container(
+        ["gnss-sdr", "--keyboard=false", "--config_file=/workspace/gnss_pvt.conf"],
+        workdir_mount=tmp_path,
+        timeout_s=180.0,
+    )
+    assert res.returncode == 0, f"gnss-sdr PVT failed: stdout={res.stdout}\nstderr={res.stderr}"
+    pos_err_m = None
+    geo_files = sorted(tmp_path.glob("*.geojson"))
+    if geo_files:
+        gj = json.loads(geo_files[-1].read_text(encoding="utf-8"))
+        coords = gj.get("geometry", {}).get("coordinates", []) if "geometry" in gj else [f["geometry"]["coordinates"] for f in gj.get("features", [])]
+        if coords:
+            rx_v = np.asarray(rx_ecef, dtype=np.float64)
+            errs = [float(np.linalg.norm(np.asarray(llh_to_ecef_m(float(c[1]), float(c[0]), float(c[2])), dtype=np.float64) - rx_v)) for c in coords]
+            pos_err_m = float(np.median(errs))
+    if pos_err_m is None and (tmp_path / "nmea.txt").is_file():
+        gga_lines = [ln.strip() for ln in (tmp_path / "nmea.txt").read_text(encoding="utf-8").splitlines() if "GGA," in ln]
+        if gga_lines:
+            parts = gga_lines[-1].split(",")
+            if len(parts) >= 10 and parts[2] and parts[4]:
+                lat_raw, ns, lon_raw, ew = float(parts[2]), parts[3], float(parts[4]), parts[5]
+                lat_d = (int(lat_raw // 100) + (lat_raw % 100.0) / 60.0) * (1.0 if ns == "N" else -1.0)
+                lon_d = (int(lon_raw // 100) + (lon_raw % 100.0) / 60.0) * (1.0 if ew == "E" else -1.0)
+                alt_d = float(parts[9] or 0.0)
+                est_ecef = np.asarray(llh_to_ecef_m(lat_d, lon_d, alt_d), dtype=np.float64)
+                pos_err_m = float(np.linalg.norm(est_ecef - np.asarray(rx_ecef, dtype=np.float64)))
+    if pos_err_m is None:
+        m = re.findall(r"Position at .*?lat\s*=\s*([+-]?\d+(?:\.\d+)?).*?lon\s*=\s*([+-]?\d+(?:\.\d+)?).*?height\s*=\s*([+-]?\d+(?:\.\d+)?)", res.stdout)
+        if m:
+            lat_f, lon_f, alt_f = map(float, m[-1])
+            est_ecef = np.asarray(llh_to_ecef_m(lat_f, lon_f, alt_f), dtype=np.float64)
+            pos_err_m = float(np.linalg.norm(est_ecef - np.asarray(rx_ecef, dtype=np.float64)))
+    assert pos_err_m is not None, f"gnss-sdr produced no PVT fix; files={[p.name for p in tmp_path.iterdir()]}; stdout={res.stdout[-2000:]}"
+    assert pos_err_m <= 10.0, f"PVT error {pos_err_m:.2f} m exceeds 10 m gate"

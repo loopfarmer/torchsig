@@ -26,6 +26,97 @@ if TYPE_CHECKING:
 
 __all__ = ["ReceiverChain", "ReceiverConfig", "ReceiverOutput"]
 
+_NOISE_BLK_LEN = 4096
+
+try:
+    from numba import njit as _numba_njit  # pragma: no cover
+except ImportError:  # pragma: no cover
+    _numba_njit = None
+
+
+_MIN_ENV_POWER = 1e-24
+
+
+def _agc_envelope_loop_py(
+    p_inst: np.ndarray,
+    env0: float,
+    hang0: int,
+    a_att: float,
+    a_dec: float,
+    hang_samples: int,
+) -> tuple[np.ndarray, float, int]:
+    n = p_inst.size
+    env_arr = np.empty(n, dtype=np.float64)
+    env = float(env0)
+    hang = int(hang0)
+    for i in range(n):
+        pv = float(p_inst[i])
+        if pv >= env:
+            env = env + a_att * (pv - env)
+            hang = hang_samples
+        elif hang > 0:
+            hang -= 1
+        else:
+            env = env + a_dec * (pv - env)
+        env = max(env, _MIN_ENV_POWER)
+        env_arr[i] = env
+    return env_arr, env, hang
+
+
+_agc_envelope_loop = _numba_njit(cache=True)(_agc_envelope_loop_py) if _numba_njit is not None else _agc_envelope_loop_py
+
+
+def _counter_normal_matrix(
+    seed: int,
+    tag: str,
+    receiver_id: str,
+    start_sample: int,
+    num_samples: int,
+    cols: int = 2,
+) -> np.ndarray:
+    """Draw counter-based normal variates keyed strictly on absolute sample blocks."""
+    if num_samples <= 0:
+        return np.empty((0, cols), dtype=np.float64)
+    out = np.empty((num_samples, cols), dtype=np.float64)
+    pos = int(start_sample)
+    written = 0
+    while written < num_samples:
+        blk_idx = pos // _NOISE_BLK_LEN
+        blk_off = pos % _NOISE_BLK_LEN
+        take = min(num_samples - written, _NOISE_BLK_LEN - blk_off)
+        rng = np.random.default_rng(derive_seed(seed, tag, receiver_id, blk_idx))
+        blk = rng.standard_normal((_NOISE_BLK_LEN, cols))
+        out[written : written + take] = blk[blk_off : blk_off + take]
+        pos += take
+        written += take
+    return out
+
+
+def _counter_uniform_matrix(
+    seed: int,
+    tag: str,
+    receiver_id: str,
+    start_sample: int,
+    num_samples: int,
+    cols: int = 4,
+) -> np.ndarray:
+    """Draw counter-based Uniform(-0.5, 0.5) variates keyed on absolute sample blocks."""
+    if num_samples <= 0:
+        return np.empty((0, cols), dtype=np.float64)
+    out = np.empty((num_samples, cols), dtype=np.float64)
+    pos = int(start_sample)
+    written = 0
+    while written < num_samples:
+        blk_idx = pos // _NOISE_BLK_LEN
+        blk_off = pos % _NOISE_BLK_LEN
+        take = min(num_samples - written, _NOISE_BLK_LEN - blk_off)
+        rng = np.random.default_rng(derive_seed(seed, tag, receiver_id, blk_idx))
+        blk = rng.uniform(-0.5, 0.5, size=(_NOISE_BLK_LEN, cols))
+        out[written : written + take] = blk[blk_off : blk_off + take]
+        pos += take
+        written += take
+    return out
+
 
 @dataclass(frozen=True)
 class ReceiverConfig:
@@ -41,17 +132,26 @@ class ReceiverConfig:
     lna_gain_db: float = 20.0
     lna_p1db_dbm: float = -15.0
     lna_phi_max_rad: float = 0.08
+    lna_iip2_dbm: float | None = None
     cfo_hz: float = 0.0
     phase_noise_deg: float = 0.0
+    phase_noise_psd_dbc_hz: tuple[float, float, float] | None = None
     iq_amp_imbalance_db: float = 0.0
     iq_phase_imbalance_rad: float = 0.0
+    dc_offset_dbfs: float | None = None
+    dc_offset_phase_rad: float = 0.0
     agc_enabled: bool = True
     agc_target_dbfs: float = -18.0
-    agc_alpha: float = 1e-2
+    agc_attack_s: float | None = None
+    agc_decay_s: float | None = None
+    agc_hang_s: float = 0.0
+    agc_alpha: float | None = None
     agc_min_gain_db: float = -40.0
     agc_max_gain_db: float = 60.0
     adc_full_scale_dbm: float = 0.0
     adc_bits: int = 12
+    adc_enob: float | None = None
+    adc_dither_lsb: float = 0.0
     seed: int = 0
 
     def __post_init__(self) -> None:
@@ -64,6 +164,8 @@ class ReceiverConfig:
             raise ValueError("frontend_rate_hz must be >= sample_rate_hz")
         if self.adc_bits < 2:  # noqa: PLR2004
             raise ValueError("adc_bits must be >= 2")
+        if self.adc_enob is not None and self.adc_enob < 1.5:  # noqa: PLR2004
+            raise ValueError("adc_enob must be >= 1.5")
 
     @property
     def resolved_frontend_rate_hz(self) -> float:
@@ -118,9 +220,13 @@ class ReceiverChain:
             self._shared_preselect = None
 
         self._resampler = StatefulRationalResampler(self.frontend_rate, config.sample_rate_hz)
-        self._agc_zi = np.zeros(1, dtype=np.float64)
+        self._agc_env_level = 1e-24
+        self._agc_hang_rem = 0
         self._agc_initialized = False
         self._agc_gain_db_last = 0.0
+        self._pn_walk_rad = 0.0
+        self._fe_sample_cursor = 0
+        self._rx_sample_cursor = 0
 
     def register_effects(self, ledger: EffectLedger) -> None:
         """Declare single ownership of all receiver effects on ``ledger``."""
@@ -152,26 +258,55 @@ class ReceiverChain:
             factor = (comp_mag / safe_mag) * np.exp(1j * am_pm)
         else:
             factor = comp_mag / safe_mag
-        return np.where(mag > 0.0, v_in * factor, 0.0 + 0.0j)
+        out = np.where(mag > 0.0, v_in * factor, 0.0 + 0.0j)
+        if self.config.lna_iip2_dbm is not None:
+            v_iip2_out = math.sqrt(max(1e-24, dbm_to_watts(float(self.config.lna_iip2_dbm) + float(self.config.lna_gain_db))))
+            out = out + (out.real * out.real + out.imag * out.imag) / max(v_iip2_out, 1e-12) * (0.25 + 0.0j)
+        return out
 
-    def _apply_causal_agc(self, iq_w: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    def _apply_causal_agc(self, iq_w: np.ndarray, sample_rate_hz: float) -> tuple[np.ndarray, np.ndarray]:
         p_inst = iq_w.real * iq_w.real + iq_w.imag * iq_w.imag
-        if not self.config.agc_enabled:
+        if not self.config.agc_enabled or iq_w.size == 0:
             zeros_db = np.zeros_like(p_inst, dtype=np.float64)
             return iq_w, zeros_db
 
-        alpha = float(np.clip(self.config.agc_alpha, 1e-6, 1.0))
+        if self.config.agc_attack_s is not None or self.config.agc_decay_s is not None:
+            tau_att = max(1e-5, float(self.config.agc_attack_s if self.config.agc_attack_s is not None else 0.010))
+            tau_dec = max(tau_att, float(self.config.agc_decay_s if self.config.agc_decay_s is not None else 0.250))
+            a_att = 1.0 - math.exp(-1.0 / (max(sample_rate_hz, 1.0) * tau_att))
+            a_dec = 1.0 - math.exp(-1.0 / (max(sample_rate_hz, 1.0) * tau_dec))
+            hang_samples = max(0, round(float(self.config.agc_hang_s) * sample_rate_hz))
+        elif self.config.agc_alpha is not None:
+            alpha = float(np.clip(self.config.agc_alpha, 1e-6, 1.0))
+            a_att = alpha
+            a_dec = alpha
+            hang_samples = 0
+        else:
+            tau_att = 0.010
+            tau_dec = 0.250
+            a_att = 1.0 - math.exp(-1.0 / (max(sample_rate_hz, 1.0) * tau_att))
+            a_dec = 1.0 - math.exp(-1.0 / (max(sample_rate_hz, 1.0) * tau_dec))
+            hang_samples = 0
+
         if not self._agc_initialized:
-            init_level = max(float(np.mean(p_inst[: min(64, p_inst.size)])), 1e-24)
-            self._agc_zi = np.array([(1.0 - alpha) * init_level], dtype=np.float64)
+            # Initialize from sample 0 so chunked and one-shot histories are identical regardless of block size
+            self._agc_env_level = max(float(p_inst[0]), 1e-24)
+            self._agc_hang_rem = 0
             self._agc_initialized = True
 
-        # Causal 1st-order EMA: env[n] = alpha * p[n] + (1 - alpha) * env[n-1]
-        env, self._agc_zi = sp_signal.lfilter([alpha], [1.0, -(1.0 - alpha)], p_inst, zi=self._agc_zi)
-        env = np.maximum(env, 1e-24)
+        env, env_last, hang_last = _agc_envelope_loop(
+            np.ascontiguousarray(p_inst, dtype=np.float64),
+            float(self._agc_env_level),
+            int(self._agc_hang_rem),
+            float(a_att),
+            float(a_dec),
+            int(hang_samples),
+        )
+        self._agc_env_level = float(env_last)
+        self._agc_hang_rem = int(hang_last)
 
         target_w = dbm_to_watts(float(self.config.adc_full_scale_dbm) + float(self.config.agc_target_dbfs))
-        desired_gain_db = 10.0 * np.log10(target_w / env)
+        desired_gain_db = 10.0 * np.log10(target_w / np.maximum(env, 1e-24))
         gain_db = np.clip(desired_gain_db, float(self.config.agc_min_gain_db), float(self.config.agc_max_gain_db))
         self._agc_gain_db_last = float(gain_db[-1])
         gain_lin = np.power(10.0, gain_db / 20.0)
@@ -183,6 +318,7 @@ class ReceiverChain:
         *,
         component_freqs_hz: Mapping[str, float] | None = None,
         block_index: int = 0,
+        start_sample: int | None = None,
     ) -> ReceiverOutput:
         """Mix pre-propagated antenna-port components through the shared nonlinear receiver chain."""
         if not components:
@@ -191,6 +327,16 @@ class ReceiverChain:
         if len(lengths) != 1:
             raise ValueError(f"All receiver-input components must have equal length, got {lengths}")
         n_fe = next(iter(lengths))
+
+        if start_sample is not None:
+            fe_start = int(start_sample)
+            self._fe_sample_cursor = fe_start + n_fe
+        elif block_index != 0:
+            fe_start = int(block_index) * max(1, n_fe)
+            self._fe_sample_cursor = fe_start + n_fe
+        else:
+            fe_start = int(self._fe_sample_cursor)
+            self._fe_sample_cursor += n_fe
 
         mix = np.zeros(n_fe, dtype=np.complex128)
         comp_powers_w: dict[str, float] = {}
@@ -210,11 +356,10 @@ class ReceiverChain:
         # Thermal noise at antenna/LNA input across active frontend noise bandwidth
         n_bw = float(self.config.preselection_bw_hz) if self.config.preselection_bw_hz else self.frontend_rate
         noise_w = thermal_noise_power_watts(n_bw, temp_k=self.config.noise_temp_k, noise_figure_db=self.config.noise_figure_db)
-        # Scale variance by noise power over frontend grid; N0 = noise_w / n_bw
         n0_w_per_hz = noise_w / n_bw
-        rng = np.random.default_rng(derive_seed(self.config.seed, "rx_noise", self.config.receiver_id, block_index))
         sigma_axis = math.sqrt(0.5 * n0_w_per_hz * self.frontend_rate)
-        noise = rng.normal(0.0, sigma_axis, size=n_fe) + 1j * rng.normal(0.0, sigma_axis, size=n_fe)
+        noise_draws = _counter_normal_matrix(self.config.seed, "rx_noise", self.config.receiver_id, fe_start, n_fe, cols=2)
+        noise = sigma_axis * (noise_draws[:, 0] + 1j * noise_draws[:, 1])
         mix_noisy = mix + noise
 
         # Estimate carrier-to-noise-density ratio C/N0 (dB-Hz) per component at input
@@ -228,12 +373,26 @@ class ReceiverChain:
         # Shared LNA nonlinearity (operates on total mixture so strong signals compress weak ones)
         after_lna = self._apply_lna(mix_noisy)
 
-        # Shared RX CFO + phase noise
+        # Shared RX CFO + white / Wiener 1/f^2 phase noise
         rx_phase = np.zeros(n_fe, dtype=np.float64)
         if abs(self.config.cfo_hz) > 0.0:
             rx_phase += self._cfo_acc.advance_radians(n_fe, self.config.cfo_hz, self.frontend_rate)
-        if self.config.phase_noise_deg > 0.0:
-            rx_phase += rng.normal(0.0, math.radians(self.config.phase_noise_deg), size=n_fe)
+        if self.config.phase_noise_deg > 0.0 or self.config.phase_noise_psd_dbc_hz is not None:
+            pn_draws = _counter_normal_matrix(self.config.seed, "rx_pn", self.config.receiver_id, fe_start, n_fe, cols=2)
+            if self.config.phase_noise_deg > 0.0:
+                rx_phase += pn_draws[:, 0] * math.radians(self.config.phase_noise_deg)
+            if self.config.phase_noise_psd_dbc_hz is not None and n_fe > 0:
+                l_1k, l_10k, l_100k = self.config.phase_noise_psd_dbc_hz
+                # 1/f^2 Wiener phase random walk anchored at 10 kHz SSB PSD L(10k) + white phase floor at 100 kHz
+                f_anchor = 10_000.0
+                s_rw = 2.0 * (10.0 ** (float(l_10k) / 10.0)) * ((2.0 * math.pi * f_anchor) ** 2)
+                s_1k = 2.0 * (10.0 ** (float(l_1k) / 10.0)) * ((2.0 * math.pi * 1_000.0) ** 2)
+                sigma_rw = math.sqrt(max(0.0, 0.5 * (s_rw + s_1k) / self.frontend_rate))
+                inc = sigma_rw * pn_draws[:, 1]
+                walk = self._pn_walk_rad + np.cumsum(inc)
+                self._pn_walk_rad = float(walk[-1] % (2.0 * math.pi))
+                sigma_floor = math.sqrt(max(0.0, (10.0 ** (float(l_100k) / 10.0)) * self.frontend_rate))
+                rx_phase += walk + sigma_floor * pn_draws[:, 0]
         after_lo = after_lna * np.exp(1j * rx_phase)
 
         if abs(self.config.iq_amp_imbalance_db) > 0.0 or abs(self.config.iq_phase_imbalance_rad) > 0.0:
@@ -245,23 +404,40 @@ class ReceiverChain:
                 dc_offset_phase_rads=0.0,
             ).astype(np.complex128)
 
-        # Stateful causal AGC
-        after_agc, agc_gain_db = self._apply_causal_agc(after_lo)
+        # Channel decimation to target output sample_rate_hz BEFORE AGC
+        at_rx_rate = self._resampler.process(after_lo) if not self._resampler.is_identity else after_lo
 
-        # Channel decimation to target output sample_rate_hz
-        at_rx_rate = self._resampler.process(after_agc) if not self._resampler.is_identity else after_agc
-        pre_adc_dbm = watts_to_dbm(float(np.mean(np.abs(at_rx_rate) ** 2))) if at_rx_rate.size else -300.0
+        # Stateful causal post-decimation time-domain AGC
+        after_agc, agc_gain_db = self._apply_causal_agc(at_rx_rate, float(self.config.sample_rate_hz))
+        n_rx = after_agc.size
+        rx_start = round(fe_start * float(self.config.sample_rate_hz) / self.frontend_rate) if start_sample is not None else self._rx_sample_cursor
+        self._rx_sample_cursor = rx_start + n_rx
 
-        # ADC hard saturation & full-scale quantization
+        if self.config.dc_offset_dbfs is not None and n_rx > 0:
+            v_fs_dc = math.sqrt(max(1e-24, dbm_to_watts(float(self.config.adc_full_scale_dbm))))
+            dc_amp = v_fs_dc * (10.0 ** (float(self.config.dc_offset_dbfs) / 20.0))
+            dc_ph = float(self.config.dc_offset_phase_rad)
+            after_agc = after_agc + dc_amp * complex(math.cos(dc_ph), math.sin(dc_ph))
+
+        pre_adc_dbm = watts_to_dbm(float(np.mean(np.abs(after_agc) ** 2))) if n_rx else -300.0
+
+        # ADC hard saturation & full-scale quantization (+ optional ENOB / TPDF dither)
         v_fs = math.sqrt(max(1e-24, dbm_to_watts(float(self.config.adc_full_scale_dbm))))
-        norm_re = at_rx_rate.real / v_fs
-        norm_im = at_rx_rate.imag / v_fs
+        norm_re = after_agc.real / v_fs
+        norm_im = after_agc.imag / v_fs
         clipped_mask = (np.abs(norm_re) > 1.0) | (np.abs(norm_im) > 1.0)
         clipped_fraction = float(np.mean(clipped_mask)) if norm_re.size else 0.0
 
+        eff_bits = float(self.config.adc_enob) if self.config.adc_enob is not None else float(self.config.adc_bits)
+        step = 2.0 / ((2.0**eff_bits) - 1.0)
+        if self.config.adc_dither_lsb > 0.0 and n_rx > 0:
+            u = _counter_uniform_matrix(self.config.seed, "rx_dither", self.config.receiver_id, rx_start, n_rx, cols=4)
+            dither_scale = float(self.config.adc_dither_lsb) * step
+            norm_re = norm_re + dither_scale * (u[:, 0] + u[:, 1])
+            norm_im = norm_im + dither_scale * (u[:, 2] + u[:, 3])
+
         norm_re = np.clip(norm_re, -1.0, 1.0)
         norm_im = np.clip(norm_im, -1.0, 1.0)
-        step = 2.0 / float((1 << self.config.adc_bits) - 1)
         q_re = np.round(norm_re / step) * step
         q_im = np.round(norm_im / step) * step
         adc_out = (q_re + 1j * q_im).astype(np.complex64)
@@ -281,9 +457,15 @@ class ReceiverChain:
             c_n0_estimates_dbhz=c_n0,
         )
 
-    def process(self, antenna_mix_iq: np.ndarray, *, block_index: int = 0) -> ReceiverOutput:
+    def process(
+        self,
+        antenna_mix_iq: np.ndarray,
+        *,
+        block_index: int = 0,
+        start_sample: int | None = None,
+    ) -> ReceiverOutput:
         """Process an already-summed antenna-port IQ block through the shared receiver."""
-        return self.process_components({"mix": antenna_mix_iq}, block_index=block_index)
+        return self.process_components({"mix": antenna_mix_iq}, block_index=block_index, start_sample=start_sample)
 
     def snapshot(self) -> dict[str, Any]:
         """Serialize receiver state for SessionRenderer checkpoints."""
@@ -292,9 +474,13 @@ class ReceiverChain:
             "shift_accs": {k: v.snapshot() for k, v in self._shift_accs.items()},
             "preselect": None if self._shared_preselect is None else self._shared_preselect.snapshot(),
             "resampler": self._resampler.snapshot(),
-            "agc_zi": self._agc_zi.copy(),
+            "agc_env_level": float(self._agc_env_level),
+            "agc_hang_rem": int(self._agc_hang_rem),
             "agc_initialized": self._agc_initialized,
             "agc_gain_db_last": self._agc_gain_db_last,
+            "pn_walk_rad": float(self._pn_walk_rad),
+            "fe_sample_cursor": int(self._fe_sample_cursor),
+            "rx_sample_cursor": int(self._rx_sample_cursor),
         }
 
     def restore(self, state: dict[str, Any]) -> None:
@@ -308,6 +494,10 @@ class ReceiverChain:
         if self._shared_preselect is not None and state["preselect"] is not None:
             self._shared_preselect.restore(state["preselect"])
         self._resampler.restore(state["resampler"])
-        self._agc_zi = np.asarray(state["agc_zi"], dtype=np.float64).copy()
+        self._agc_env_level = float(state["agc_env_level"])
+        self._agc_hang_rem = int(state["agc_hang_rem"])
         self._agc_initialized = bool(state["agc_initialized"])
         self._agc_gain_db_last = float(state["agc_gain_db_last"])
+        self._pn_walk_rad = float(state.get("pn_walk_rad", 0.0))
+        self._fe_sample_cursor = int(state.get("fe_sample_cursor", 0))
+        self._rx_sample_cursor = int(state.get("rx_sample_cursor", 0))

@@ -9,6 +9,7 @@ from typing import Any
 import numpy as np
 
 from torchsig.sessions.clock import PhaseAccumulator, SessionClock, derive_seed
+from torchsig.sessions.resampler import apply_sfo_ppm
 from torchsig.sessions.schemas import EventRecord
 
 __all__ = [
@@ -17,9 +18,11 @@ __all__ = [
     "LoRaConfig",
     "decode_lora_frame",
     "encode_lora_symbols",
+    "is_ldro_enabled",
 ]
 
 LORA_CARRIER_HZ = 915_000_000.0
+_LDRO_MIN_SYM_DUR_S = 0.016 - 1e-12
 _DEFAULT_PAYLOAD = b"TORCHSIG_LORA"
 _SF_MIN = 7
 _SF_MAX = 12
@@ -171,19 +174,24 @@ def _diagonal_deinterleave(syms: list[int], sf_eff: int, rdd: int, *, is_header:
     return out_cws
 
 
+def is_ldro_enabled(sf: int, bw_hz: float, override: bool | None = None) -> bool:
+    """Resolve Semtech Low Data Rate Optimize (auto-enabled when T_sym >= 16 ms, e.g. SF11/12 @ 125 kHz)."""
+    if override is not None:
+        return bool(override)
+    return (float(1 << int(sf)) / float(bw_hz)) >= _LDRO_MIN_SYM_DUR_S
+
+
 def encode_lora_symbols(
     payload: bytes,
     *,
     sf: int = 7,
     cr: int = 2,
     header_cr: int = 4,
+    low_data_rate_optimize: bool = False,
+    implicit_header: bool = False,
+    has_crc: bool = True,
 ) -> tuple[list[int], int]:
-    """Encode explicit-header Semtech / `gr-lora_sdr` LoRa CSS symbol indices (`0 .. 2^SF - 1`).
-
-    Returns `(symbols, header_sym_count)` where the first `8` symbols form the reduced-rate
-    (`SF - 2`, `CR = 4/8`) explicit header block and the remaining symbols carry whitened payload
-    and CRC-16 at `(SF, CR)`.
-    """
+    """Encode Semtech / `gr-lora_sdr` LoRa CSS symbol indices (`0 .. 2^SF - 1`) with optional LDRO/implicit/CRC."""
     if not (_SF_MIN <= sf <= _SF_MAX):
         raise ValueError(f"Unsupported spreading factor SF={sf}; expected 7..12")
     if not (_CR_MIN <= cr <= _CR_MAX):
@@ -193,26 +201,32 @@ def encode_lora_symbols(
 
     white = _whitening_bytes(len(payload))
     whitened = bytes(a ^ b for a, b in zip(payload, white, strict=True))
-    crc = _crc16_ccitt(payload)
-
-    nibs: list[int] = _header_nibbles(len(payload), cr, has_crc=True)
+    nibs: list[int] = [] if implicit_header else _header_nibbles(len(payload), cr, has_crc=has_crc)
     for byte in whitened:
         nibs.append(byte & 0xF)
         nibs.append((byte >> 4) & 0xF)
-    nibs.extend([(crc >> 0) & 0xF, (crc >> 4) & 0xF, (crc >> 8) & 0xF, (crc >> 12) & 0xF])
+    if has_crc:
+        crc = _crc16_ccitt(payload)
+        nibs.extend([(crc >> 0) & 0xF, (crc >> 4) & 0xF, (crc >> 8) & 0xF, (crc >> 12) & 0xF])
 
-    hdr_sf = sf - 2
-    hdr_nibs = [nibs[idx] if idx < len(nibs) else 0 for idx in range(hdr_sf)]
-    hdr_cws = [_hamming_encode_nibble(nib, header_cr) for nib in hdr_nibs]
-    syms_int = _diagonal_interleave(hdr_cws, hdr_sf, 4 + header_cr, is_header=True)
-    n_hdr_syms = len(syms_int)
+    pay_sf = (sf - 2) if low_data_rate_optimize else sf
+    syms_int: list[int] = []
+    n_hdr_syms = 0
+    if implicit_header:
+        rem = list(nibs)
+    else:
+        hdr_sf = sf - 2
+        hdr_nibs = [nibs[idx] if idx < len(nibs) else 0 for idx in range(hdr_sf)]
+        hdr_cws = [_hamming_encode_nibble(nib, header_cr) for nib in hdr_nibs]
+        syms_int.extend(_diagonal_interleave(hdr_cws, hdr_sf, 4 + header_cr, is_header=True))
+        n_hdr_syms = len(syms_int)
+        rem = list(nibs[hdr_sf:])
 
-    rem = list(nibs[hdr_sf:])
-    while len(rem) % sf != 0:
+    while len(rem) % pay_sf != 0:
         rem.append(0)
     if rem:
         pay_cws = [_hamming_encode_nibble(nib, cr) for nib in rem]
-        syms_int.extend(_diagonal_interleave(pay_cws, sf, 4 + cr, is_header=False))
+        syms_int.extend(_diagonal_interleave(pay_cws, pay_sf, 4 + cr, is_header=bool(low_data_rate_optimize)))
 
     n_fft = 1 << int(sf)
     syms = [(_gray_decode(sym) + 1) % n_fft for sym in syms_int]
@@ -251,12 +265,21 @@ class LoRaConfig:
     burst_period_s: float = 0.08
     center_freq_hz: float = 0.0
     carrier_offset_hz: float = 0.0
+    sfo_ppm: float = 0.0
+    low_data_rate_optimize: bool | None = None
+    implicit_header: bool = False
+    has_crc: bool = True
     amplitude: float = 0.85
-    noise_std: float = 0.008
+    noise_std: float = 0.0
+
+    @property
+    def effective_ldro(self) -> bool:
+        """Resolved Low Data Rate Optimize flag for ``(sf, bw_hz)``."""
+        return is_ldro_enabled(self.sf, self.bw_hz, self.low_data_rate_optimize)
 
 
 class LoRaCSSEmitter:
-    """Stateful coded LoRa CSS (`SF7..12`, `Hamming FEC`, interleaver, whitening, CRC-16) emitter."""
+    """Stateful coded LoRa CSS (`SF7..12`, `LDRO`, `Hamming FEC`, interleaver, whitening, CRC-16) emitter."""
 
     def __init__(self, emitter_id: str, config: LoRaConfig | None = None) -> None:
         self.emitter_id = str(emitter_id)
@@ -270,8 +293,14 @@ class LoRaCSSEmitter:
             self.config.payload,
             sf=int(self.config.sf),
             cr=int(self.config.cr),
+            low_data_rate_optimize=self.config.effective_ldro,
+            implicit_header=bool(self.config.implicit_header),
+            has_crc=bool(self.config.has_crc),
         )
-        self._burst_iq = self._build_packet()
+        burst_iq = self._build_packet()
+        if abs(float(self.config.sfo_ppm)) > 0.0:
+            burst_iq = apply_sfo_ppm(burst_iq, float(self.config.sfo_ppm))
+        self._burst_iq = burst_iq
         self._lead_samples = max(64, self._sym_len // 2)
         self._period_samples = max(
             self._burst_iq.size + 2 * self._sym_len,
@@ -282,8 +311,8 @@ class LoRaCSSEmitter:
         base_up = _chirp_symbol(0, n_fft=self._n_fft, sps=self._sps, down=False)
         chunks: list[np.ndarray] = [base_up for _ in range(int(self.config.n_preamble))]
         sw = int(self.config.sync_word)
-        sw0 = ((sw >> 4) & 0xF) * max(1, self._n_fft // 16)
-        sw1 = (sw & 0xF) * max(1, self._n_fft // 16)
+        sw0 = ((sw >> 4) & 0xF) * 8
+        sw1 = (sw & 0xF) * 8
         chunks.append(_chirp_symbol(sw0, n_fft=self._n_fft, sps=self._sps, down=False))
         chunks.append(_chirp_symbol(sw1, n_fft=self._n_fft, sps=self._sps, down=False))
         base_down = _chirp_symbol(0, n_fft=self._n_fft, sps=self._sps, down=True)
@@ -385,8 +414,10 @@ def decode_lora_frame(
     sf: int = 7,
     bw_hz: float = 125_000.0,
     n_preamble: int = 8,
+    low_data_rate_optimize: bool | None = None,
 ) -> list[dict[str, Any]]:
     """Independent LoRa CSS preamble+SFD synchronizer, FFT dechirper, and Hamming/CRC-16 decoder."""
+    ldro = is_ldro_enabled(sf, bw_hz, low_data_rate_optimize)
     sig = np.asarray(iq, dtype=np.complex128).reshape(-1)
     sps = max(1, round(float(sample_rate_hz) / float(bw_hz)))
     n_fft = 1 << int(sf)
@@ -452,7 +483,7 @@ def decode_lora_frame(
         # Extract sync word from 2 symbols before SFD
         sw0_bin, _ = _dechirp_bin(sig[best_sfd - 2 * sym_len + best_shift : best_sfd - sym_len + best_shift], ref_down, n_fft, sps)
         sw1_bin, _ = _dechirp_bin(sig[best_sfd - sym_len + best_shift : best_sfd + best_shift], ref_down, n_fft, sps)
-        step = max(1, n_fft // 16)
+        step = 8
         sync_word = ((round(sw0_bin / step) & 0xF) << 4) | (round(sw1_bin / step) & 0xF)
 
         # Decode reduced-rate explicit header (`CR=4/8`, `sf_eff=sf-2`, `8` symbols)
@@ -479,9 +510,10 @@ def decode_lora_frame(
             continue
 
         # Recover all remaining nibbles (payload nibbles + 4 CRC nibbles when enabled)
+        pay_sf = (sf - 2) if ldro else sf
         total_nibs = _MIN_HEADER_NIBBLES + 2 * payload_len + (4 if has_crc else 0)
         rem_nibs = max(0, total_nibs - hdr_sf)
-        n_blocks = (rem_nibs + sf - 1) // sf
+        n_blocks = (rem_nibs + pay_sf - 1) // pay_sf
         n_pay_syms = n_blocks * (4 + cr)
         data_start = pay_start + n_hdr_syms * sym_len
         if data_start + n_pay_syms * sym_len > sig.size:
@@ -491,7 +523,7 @@ def decode_lora_frame(
             c0 = data_start + s_i * sym_len
             pk, _ = _dechirp_bin(sig[c0 : c0 + sym_len], ref_down, n_fft, sps)
             pay_raw.append(_gray_encode((pk - 1) % n_fft))
-        pay_cws = _diagonal_deinterleave(pay_raw, sf, 4 + cr, is_header=False)
+        pay_cws = _diagonal_deinterleave(pay_raw, pay_sf, 4 + cr, is_header=bool(ldro))
         all_nibs = hdr_nibs + [_hamming_decode_codeword(cw, cr) for cw in pay_cws]
         data_nibs = all_nibs[_MIN_HEADER_NIBBLES:total_nibs]
         whitened = bytes(

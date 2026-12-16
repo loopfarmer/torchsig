@@ -157,7 +157,7 @@ class SessionRenderer:
 
             resampler = copy.deepcopy(self._resampler_proto[key])
             resampler.restore(l_states[key]["resampler"])
-            em_start = resampler._global_in_idx  # noqa: SLF001 - exact input stream cursor
+            em_start = resampler.input_cursor
             em_count = resampler.required_input_count(num_samples)
 
             if em_count > 0:
@@ -222,7 +222,7 @@ class SessionRenderer:
             proc_copy = copy.deepcopy(proc)
             if rx_states[rx_id] is not None and hasattr(proc_copy, "restore"):
                 proc_copy.restore(rx_states[rx_id])
-            rx_out = proc_copy.process(antenna_c64, block_index=start_sample // max(1, num_samples))
+            rx_out = proc_copy.process(antenna_c64, start_sample=start_sample)
             if hasattr(proc_copy, "snapshot"):
                 rx_states[rx_id] = proc_copy.snapshot()
             post_rx = rx_out.iq

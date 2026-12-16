@@ -5,8 +5,10 @@ from __future__ import annotations
 import hashlib
 import importlib.metadata as importlib_metadata
 import json
+import math
 import os
 import tempfile
+import warnings
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -25,6 +27,39 @@ def _default_cache_dir() -> Path:
     return Path(tempfile.gettempdir()) / "torchsig_sionna_rt_cache"
 
 
+_PREFERRED_MI_VARIANTS: tuple[str, ...] = (
+    "metal_ad_mono_polarized",
+    "cuda_ad_mono_polarized",
+    "llvm_ad_mono_polarized",
+)
+
+
+def _resolve_mitsuba_variant(mi: Any, requested: str) -> str:
+    """Resolve best available Mitsuba AD polarized variant without unnecessary global thrashing."""
+    avail = set(mi.variants())
+    req = str(requested)
+    if req != "auto":
+        if req not in avail:
+            raise RuntimeError(f"Requested Mitsuba variant {req!r} not in available variants {sorted(avail)}")
+        return req
+    cur = mi.variant()
+    if cur in avail and cur in _PREFERRED_MI_VARIANTS:
+        return str(cur)
+    for cand in _PREFERRED_MI_VARIANTS:
+        if cand in avail:
+            return cand
+    for cand in sorted(avail):
+        if "mono_polarized" in cand:
+            return str(cand)
+    return str(next(iter(sorted(avail))))
+
+
+def _atomic_write_bytes(dest: Path, data: bytes) -> None:
+    tmp_path = dest.with_name(f".{dest.name}.tmp.{os.getpid()}")
+    tmp_path.write_bytes(data)
+    tmp_path.replace(dest)
+
+
 class SionnaRTChannelProvider:
     """Sionna RT 2.2+ physical ray-tracing provider implementing :class:`ChannelProvider`.
 
@@ -32,9 +67,9 @@ class SionnaRTChannelProvider:
       - Zero ``mitsuba``, ``sionna.rt``, ``trimesh``, or local ``pcl_sim`` imports at module load.
       - Explicitly sets ``DRJIT_CACHE_DIR`` to a writable cache path if unset.
       - Uses ``paths.cir(normalize_delays=False, out_type="numpy")`` and NEVER re-applies
-        ``exp(-j * 2 * pi * f_c * tau)`` (verified via startup free-space self-check).
-      - Caches immutable :class:`PathTable` artifacts keyed by geometry, materials, carrier,
-        poses, solver flags, seed, and backend package versions.
+        ``exp(-j * 2 * pi * f_c * tau)`` (verified via startup free-space + 1-bounce self-check).
+      - Caches immutable :class:`PathTable` artifacts atomically keyed by geometry, materials, carrier,
+        poses, solver flags, seed, variant, and backend package versions.
     """
 
     provider_name = "sionna_rt"
@@ -42,7 +77,7 @@ class SionnaRTChannelProvider:
     def __init__(
         self,
         *,
-        variant: str = "llvm_ad_mono_polarized",
+        variant: str = "auto",
         max_depth: int = 1,
         samples_per_src: int = 16384,
         los: bool = True,
@@ -94,8 +129,9 @@ class SionnaRTChannelProvider:
 
         import mitsuba as mi  # noqa: PLC0415
 
-        if mi.variant() != self.variant:
-            mi.set_variant(self.variant)
+        resolved_variant = _resolve_mitsuba_variant(mi, self.variant)
+        if mi.variant() != resolved_variant:
+            mi.set_variant(resolved_variant)
         from sionna import rt  # noqa: PLC0415
 
         if self._versions is None:
@@ -105,7 +141,10 @@ class SionnaRTChannelProvider:
                 except importlib_metadata.PackageNotFoundError:
                     return "unknown"
 
-            self._versions = {pkg: _pkg_ver(pkg) for pkg in ("sionna-rt", "mitsuba", "drjit", "trimesh")}
+            self._versions = {
+                **{pkg: _pkg_ver(pkg) for pkg in ("sionna-rt", "mitsuba", "drjit", "trimesh")},
+                "mitsuba_variant": resolved_variant,
+            }
 
         if self.run_startup_self_check and not self._self_checked:
             self._verify_cir_conventions(rt)
@@ -114,7 +153,9 @@ class SionnaRTChannelProvider:
 
     @staticmethod
     def _verify_cir_conventions(rt: Any) -> None:
-        """Verify Sionna RT ``paths.cir(normalize_delays=False)`` delay, loss, and phase once per provider."""
+        """Verify Sionna RT ``paths.cir(normalize_delays=False)`` free-space and 1-bounce reflection conventions."""
+        import trimesh  # noqa: PLC0415
+
         scene = rt.load_scene(None)
         freq_hz = 2.4e9
         scene.frequency = freq_hz
@@ -143,6 +184,39 @@ class SionnaRTChannelProvider:
         phase_err = abs(np.angle(a / (raw * np.exp(-2j * np.pi * freq_hz * tau))))
         if phase_err > phase_tol_rad:
             raise RuntimeError(f"Sionna RT phase convention mismatch: {phase_err} rad (> {phase_tol_rad} rad)")
+
+        # Verify 1-bounce specular ground reflection geometry & finite reflected path
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ply = Path(tmpdir) / "sc_ground.ply"
+            trimesh.Trimesh(
+                vertices=[[-5, -5, 0], [15, -5, 0], [15, 5, 0], [-5, 5, 0]],
+                faces=[[0, 1, 2], [0, 2, 3]],
+                process=False,
+            ).export(str(ply))
+            r_scene = rt.load_scene(None)
+            r_scene.frequency = freq_hz
+            r_scene.tx_array = rt.PlanarArray(num_rows=1, num_cols=1, pattern="iso", polarization="H")
+            r_scene.rx_array = rt.PlanarArray(num_rows=1, num_cols=1, pattern="iso", polarization="H")
+            mat = rt.RadioMaterial(name="sc_gnd_mat", relative_permittivity=5.0, conductivity=0.03, thickness=0.25)
+            r_scene.add(rt.SceneObject(fname=str(ply), name="sc_gnd", radio_material=mat))
+            r_scene.add(rt.Transmitter(name="sc_tx", position=[0.0, 0.0, 1.0]))
+            r_scene.add(rt.Receiver(name="sc_rx", position=[10.0, 0.0, 1.0]))
+            r_paths = rt.PathSolver(deterministic=True)(
+                r_scene,
+                max_depth=1,
+                samples_per_src=512,
+                los=True,
+                specular_reflection=True,
+                diffuse_reflection=False,
+                refraction=False,
+            )
+            _, rt_cir = r_paths.cir(normalize_delays=False, out_type="numpy")
+            rt_flat = np.sort(np.asarray(rt_cir).reshape(-1))
+            if rt_flat.size < 2:  # noqa: PLR2004
+                raise RuntimeError("Sionna RT 1-bounce reflection self-check failed to find reflected path")
+            expected_refl_tau = math.hypot(10.0, 2.0) / C_LIGHT_MPS
+            if abs(float(rt_flat[1]) - expected_refl_tau) > delay_tol_s:
+                raise RuntimeError(f"Sionna RT 1-bounce reflection delay mismatch: {rt_flat[1]} vs {expected_refl_tau}")
 
     def _build_cache_key(
         self,
@@ -216,12 +290,36 @@ class SionnaRTChannelProvider:
 
         rt_scene = rt.load_scene(None)
         rt_scene.frequency = float(carrier_hz)
+        tx_pols = {(t.polarization, t.antenna_pattern, t.num_elements) for t in transmitters}
+        rx_pols = {(r.polarization, r.antenna_pattern, r.num_elements) for r in receivers}
+        if len(tx_pols) > 1 or len(rx_pols) > 1:
+            warnings.warn(
+                "SionnaRTChannelProvider uses a shared scene tx_array/rx_array; heterogeneous per-endpoint configs use first endpoint.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
         tx_pol = transmitters[0].polarization if transmitters else "H"
         tx_pat = transmitters[0].antenna_pattern if transmitters else "iso"
+        tx_nelem = max(1, int(transmitters[0].num_elements)) if transmitters else 1
         rx_pol = receivers[0].polarization if receivers else "H"
         rx_pat = receivers[0].antenna_pattern if receivers else "iso"
-        rt_scene.tx_array = rt.PlanarArray(num_rows=1, num_cols=1, pattern=tx_pat, polarization=tx_pol)
-        rt_scene.rx_array = rt.PlanarArray(num_rows=1, num_cols=1, pattern=rx_pat, polarization=rx_pol)
+        rx_nelem = max(1, int(receivers[0].num_elements)) if receivers else 1
+        rt_scene.tx_array = rt.PlanarArray(
+            num_rows=1,
+            num_cols=tx_nelem,
+            vertical_spacing=0.5,
+            horizontal_spacing=0.5,
+            pattern=tx_pat,
+            polarization=tx_pol,
+        )
+        rt_scene.rx_array = rt.PlanarArray(
+            num_rows=1,
+            num_cols=rx_nelem,
+            vertical_spacing=0.5,
+            horizontal_spacing=0.5,
+            pattern=rx_pat,
+            polarization=rx_pol,
+        )
 
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp_root = Path(tmpdir)
@@ -282,16 +380,18 @@ class SionnaRTChannelProvider:
         a_arr = np.where(valid_arr, a_arr, 0.0 + 0.0j)
         inter_arr = np.asarray(paths.interactions, dtype=np.int32)
 
+        tmp_npz = npz_path.with_name(f".{npz_path.stem}.tmp.{os.getpid()}.npz")
         np.savez(
-            npz_path,
+            tmp_npz,
             delay_s=tau_arr,
             coeff=a_arr,
             valid=valid_arr,
             interactions=inter_arr,
         )
-        meta_path.write_text(
-            json.dumps({"cache_key": cache_key, "carrier_hz": carrier_hz, "versions": versions}, indent=2),
-            encoding="utf-8",
+        tmp_npz.replace(npz_path)
+        _atomic_write_bytes(
+            meta_path,
+            json.dumps({"cache_key": cache_key, "carrier_hz": carrier_hz, "versions": versions}, indent=2).encode("utf-8"),
         )
         return PathTable(
             tx_ids=tx_ids,

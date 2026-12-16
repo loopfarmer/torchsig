@@ -13,6 +13,8 @@ import numpy as np
 
 from torchsig.protocols.base import FrameEvent, StackTrace
 from torchsig.protocols.wifi.phy_11a import encode_wifi_11a_ppdu
+from torchsig.sessions.clock import derive_seed
+from torchsig.sessions.resampler import apply_sfo_ppm
 from torchsig.sessions.schemas import EventRecord
 
 if TYPE_CHECKING:
@@ -114,7 +116,9 @@ class Wifi11aEmitterConfig:
     include_beacon: bool = True
     ssid: str = "TORCHSIG_AP"
     bssid: bytes = b"\x02\x00\x00\x00\x00\xff"
-    scrambler_seed: int = 0b1011101
+    scrambler_seed: int | None = None
+    carrier_offset_hz: float = 0.0
+    sfo_ppm: float = 0.0
     dropped_gain: float = 0.001
 
     def __post_init__(self) -> None:
@@ -124,6 +128,15 @@ class Wifi11aEmitterConfig:
         rate_tol_hz = 1e-3
         if abs(float(self.native_sample_rate_hz) - 20_000_000.0) > rate_tol_hz:
             raise ValueError("IEEE 802.11a/g OFDM PHY native_sample_rate_hz must be 20e6 Hz")
+        scrambler_max_seed = 127
+        if self.scrambler_seed is not None and not 1 <= int(self.scrambler_seed) <= scrambler_max_seed:
+            raise ValueError("scrambler_seed must be in 1..127 when set")
+
+
+def _resolve_scrambler_seed(cfg_seed: int | None, emitter_id: str, frame_index: int) -> int:
+    if cfg_seed is not None:
+        return int(cfg_seed)
+    return 1 + (derive_seed(0x80211A, emitter_id, int(frame_index)) % 127)
 
 
 class Wifi11aSessionEmitter:
@@ -137,9 +150,27 @@ class Wifi11aSessionEmitter:
         self.trace = trace
 
         scheduled: list[tuple[int, int, np.ndarray, FrameEvent]] = []
+        sfo_ppm = float(config.sfo_ppm)
+
+        def _apply_rf_impairments(burst: np.ndarray, start_idx: int) -> np.ndarray:
+            arr = np.asarray(burst, dtype=np.complex128)
+            if abs(sfo_ppm) > 0.0:
+                arr = apply_sfo_ppm(arr, sfo_ppm)
+            cfo_hz = float(config.carrier_offset_hz)
+            if abs(cfo_hz) > 0.0 and arr.size > 0:
+                t_vec = (float(start_idx) + np.arange(arr.size, dtype=np.float64)) / self.native_sample_rate_hz
+                arr = arr * np.exp(2j * np.pi * cfo_hz * t_vec)
+            return arr.astype(np.complex64)
+
+        frame_counter = 0
         if config.include_beacon:
             beacon_mpdu = build_mac_beacon_frame(config.bssid, config.ssid, seq_num=0)
-            beacon_ppdu = encode_wifi_11a_ppdu(beacon_mpdu, rate_mbps=6.0, scrambler_seed=config.scrambler_seed)
+            beacon_seed = _resolve_scrambler_seed(config.scrambler_seed, self.emitter_id, frame_counter)
+            frame_counter += 1
+            beacon_ppdu = _apply_rf_impairments(
+                encode_wifi_11a_ppdu(beacon_mpdu, rate_mbps=6.0, scrambler_seed=beacon_seed),
+                40,
+            )
             beacon_ev = FrameEvent(
                 event_id="beacon_0",
                 sender_id=self.emitter_id,
@@ -158,10 +189,15 @@ class Wifi11aSessionEmitter:
         # Shift trace events past beacon cleanly if beacon occupies [40, 40+dur)
         shift_samples = scheduled[-1][1] + 200 if (scheduled and trace.events and trace.events[0].start_sample_20m < scheduled[-1][1] + 100) else 0
         for ev in trace.events:
-            ppdu = encode_wifi_11a_ppdu(ev.frame_bytes, rate_mbps=ev.rate_mbps, scrambler_seed=config.scrambler_seed)
+            ev_seed = _resolve_scrambler_seed(config.scrambler_seed, self.emitter_id, frame_counter)
+            frame_counter += 1
+            s0 = ev.start_sample_20m + shift_samples
+            ppdu = _apply_rf_impairments(
+                encode_wifi_11a_ppdu(ev.frame_bytes, rate_mbps=ev.rate_mbps, scrambler_seed=ev_seed),
+                s0,
+            )
             if ev.dropped:
                 ppdu = (ppdu * float(config.dropped_gain)).astype(np.complex64)
-            s0 = ev.start_sample_20m + shift_samples
             shifted_ev = FrameEvent(
                 event_id=ev.event_id,
                 sender_id=ev.sender_id,

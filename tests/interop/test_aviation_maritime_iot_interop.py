@@ -319,56 +319,61 @@ def test_nexus_th_docker_rtl433_decode(tmp_path: Path) -> None:
 
 
 @pytest.mark.skipif(not docker_available() or not image_available(), reason="Docker daemon or torchsig-interop image unavailable")
-def test_lora_docker_gr_lora_sdr_decode(tmp_path: Path) -> None:
-    """Verify LoRaCSSEmitter IQ is decoded externally by gr-lora_sdr (`lora_sdr_lora_rx`) inside Docker."""
+@pytest.mark.parametrize(("sf", "sfo_ppm"), [(7, 10.0), (7, -10.0), (11, 0.0), (11, 2.0), (12, 0.0)])
+def test_lora_docker_gr_lora_sdr_decode(tmp_path: Path, sf: int, sfo_ppm: float) -> None:
+    """Verify LoRaCSSEmitter IQ (SF7 +-10 ppm SFO, SF11 LDRO, SF12 LDRO) decodes via gr-lora_sdr."""
     bw = 125_000.0
     oversample = 2
     fs = bw * oversample
-    duration_s = 0.24
+    duration_s = {7: 0.16, 11: 1.5, 12: 2.6}[sf]
     total_samples = round(duration_s * fs)
-    payload = b"TORCHSIG_LORA"
+    payload = f"TORCHSIG_LORA_SF{sf}".encode("ascii")
+    # Couple shared crystal CFO to SFO (+-10 ppm @ 868.1 MHz) matching gr-lora_sdr's crystal-locked frame_sync
+    carrier_offset_hz = sfo_ppm * 1e-6 * 868_100_000.0
     cfg = LoRaConfig(
         payload=payload,
-        sf=7,
+        sf=sf,
         bw_hz=bw,
         cr=2,
         sync_word=0x12,
         oversample=oversample,
-        burst_period_s=0.16,
+        burst_period_s=duration_s + 1.0,
         center_freq_hz=LORA_CARRIER_HZ,
-        carrier_offset_hz=0.0,
+        carrier_offset_hz=carrier_offset_hz,
+        sfo_ppm=sfo_ppm,
         amplitude=0.9,
-        noise_std=0.004,
+        noise_std=0.002,
     )
     sess_cfg = SessionConfig(
-        session_id="lora_docker",
-        seed=1603,
+        session_id=f"lora_docker_sf{sf}",
+        seed=1603 + sf,
         duration_s=duration_s,
         emitters=(EmitterSpec("lora_dk", "iot.lora.css", LORA_CARRIER_HZ, fs),),
         receivers=(ReceiverSpec("rx_0", LORA_CARRIER_HZ, fs),),
     )
     iq = SessionRenderer(sess_cfg, {"lora_dk": LoRaCSSEmitter("lora_dk", cfg)}).render_chunks("rx_0", total_samples, total_samples)[0].post_rx_iq
-    lead_noise = (0.004 / float(np.sqrt(2.0))) * (
+    lead_noise = (0.002 / float(np.sqrt(2.0))) * (
         np.random.default_rng(1).standard_normal(4_000) + 1j * np.random.default_rng(2).standard_normal(4_000)
     ).astype(np.complex64)
-    padded = np.concatenate([lead_noise, iq, np.zeros(round(0.2 * fs), dtype=np.complex64)])
+    padded = np.concatenate([lead_noise, iq, np.zeros(round(0.4 * fs), dtype=np.complex64)])
     (tmp_path / "lora.cf32").write_bytes(padded.tobytes())
 
-    in_container = """
+    in_container = f"""
 from gnuradio import blocks, gr, lora_sdr
 
 tb = gr.top_block()
 src = blocks.file_source(gr.sizeof_gr_complex, "/workspace/lora.cf32", False)
-rx = lora_sdr.lora_sdr_lora_rx(868100000, 125000, 2, True, False, 255, 250000, 7, [0x12], False, 2, [True, True])
+src.set_min_output_buffer(131072)
+rx = lora_sdr.lora_sdr_lora_rx(868100000, 125000, 2, True, False, 255, 250000, {sf}, [0x12], False, 2, [True, True])
 snk = blocks.vector_sink_b()
 tb.connect(src, rx, snk)
 tb.run()
 decoded_bytes = bytes(snk.data())
 print("DECODED_BYTES:", decoded_bytes.decode("utf-8", "replace"))
-assert b"TORCHSIG_LORA" in decoded_bytes, f"Missing TORCHSIG_LORA in {decoded_bytes!r}"
+assert {payload!r} in decoded_bytes, f"Missing payload in {{decoded_bytes!r}}"
 """
     (tmp_path / "run_lora_rx.py").write_text(in_container, encoding="utf-8")
     res = run_in_interop_container(["python3", "/workspace/run_lora_rx.py"], workdir_mount=tmp_path)
     assert res.returncode == 0, f"gr-lora_sdr failed: stdout={res.stdout}\nstderr={res.stderr}"
-    assert "TORCHSIG_LORA" in res.stdout
+    assert payload.decode("ascii") in res.stdout
     assert "CRC valid!" in res.stdout or "rx msg:" in res.stdout

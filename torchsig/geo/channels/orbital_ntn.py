@@ -22,6 +22,7 @@ __all__ = [
 ]
 
 EARTH_RADIUS_M = 6_371_000.0
+EARTH_ROTATION_RAD_S = 7.2921159e-5
 _MIN_ELEV_DEG = 0.0
 _MAX_ELEV_DEG = 90.0
 
@@ -30,12 +31,21 @@ def curved_earth_slant_range_m(altitude_m: float, elevation_deg: float) -> float
     """Exact spherical-Earth slant range `d = -R_E sin(el) + sqrt((R_E sin(el))^2 + h^2 + 2 R_E h)`."""
     if altitude_m <= 0.0:
         raise ValueError("altitude_m must be positive")
-    if not (_MIN_ELEV_DEG <= elevation_deg <= _MAX_ELEV_DEG):
+    if not _MIN_ELEV_DEG <= elevation_deg <= _MAX_ELEV_DEG:
         raise ValueError("elevation_deg must be in [0, 90]")
     sin_el = math.sin(math.radians(float(elevation_deg)))
     r_e = EARTH_RADIUS_M
     h = float(altitude_m)
     return -r_e * sin_el + math.sqrt((r_e * sin_el) ** 2 + h * h + 2.0 * r_e * h)
+
+
+def _rodrigues_rotate(v: np.ndarray, axis: np.ndarray, angle_rad: float) -> np.ndarray:
+    """Rotate 3D vector ``v`` around unit ``axis`` by ``angle_rad``."""
+    if abs(angle_rad) <= 0.0:
+        return v
+    c = math.cos(angle_rad)
+    s = math.sin(angle_rad)
+    return v * c + np.cross(axis, v) * s + axis * (float(np.dot(axis, v)) * (1.0 - c))
 
 
 @dataclass(frozen=True)
@@ -47,24 +57,55 @@ class OrbitalLinkSpec:
     orbital_speed_mps: float = 7_585.0
     heading_rad: float = 0.0
     approach: bool = True
+    include_earth_rotation: bool = True
+    observer_lat_deg: float = 35.0
+
+    def sat_enu_at(self, epoch_s: float) -> np.ndarray:
+        """Return 3D satellite position in observer ENU meters at ``epoch_s`` under circular Keplerian + Earth-rotation motion."""
+        r_e = EARTH_RADIUS_M
+        r_orb = r_e + float(self.altitude_m)
+        el0 = math.radians(float(self.elevation_deg))
+        arg = min(1.0, max(-1.0, (r_e / r_orb) * math.cos(el0)))
+        psi0 = max(0.0, math.acos(arg) - el0)
+        omega_orb = float(self.orbital_speed_mps) / r_orb
+        psi_t = (psi0 - omega_orb * float(epoch_s)) if self.approach else (psi0 + omega_orb * float(epoch_s))
+        e_h = np.array([math.cos(self.heading_rad), math.sin(self.heading_rad), 0.0], dtype=np.float64)
+        e_u = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+        pos_ec = r_orb * (math.sin(psi_t) * e_h + math.cos(psi_t) * e_u)
+        if self.include_earth_rotation and abs(float(epoch_s)) > 0.0:
+            lat = math.radians(float(self.observer_lat_deg))
+            spin_axis = np.array([0.0, math.cos(lat), math.sin(lat)], dtype=np.float64)
+            pos_ec = _rodrigues_rotate(pos_ec, spin_axis, -EARTH_ROTATION_RAD_S * float(epoch_s))
+        return pos_ec - r_e * e_u
+
+    def elevation_at_deg(self, epoch_s: float = 0.0) -> float:
+        """Instantaneous topocentric elevation angle (degrees, signed) at ``epoch_s``."""
+        p = self.sat_enu_at(float(epoch_s))
+        r = max(1.0, float(np.linalg.norm(p)))
+        return math.degrees(math.asin(max(-1.0, min(1.0, float(p[2]) / r))))
 
     def slant_range_m(self, epoch_s: float = 0.0) -> float:
-        """Instantaneous slant range at ``epoch_s`` including first-order radial motion."""
-        d0 = curved_earth_slant_range_m(self.altitude_m, self.elevation_deg)
-        vr = self.radial_velocity_mps()
-        return max(1_000.0, d0 - vr * float(epoch_s))
+        """Instantaneous slant range at ``epoch_s`` from circular orbital propagation."""
+        if not float(epoch_s):
+            return curved_earth_slant_range_m(self.altitude_m, self.elevation_deg)
+        p = self.sat_enu_at(float(epoch_s))
+        return max(1_000.0, float(np.linalg.norm(p)))
 
-    def radial_velocity_mps(self) -> float:
-        """Radial closing velocity (`> 0` means approaching -> positive Doppler shift)."""
-        cos_el = math.cos(math.radians(float(self.elevation_deg)))
-        # Spherical-geometry projection factor R_E / (R_E + h) * cos(el)
-        ratio = EARTH_RADIUS_M / (EARTH_RADIUS_M + float(self.altitude_m))
-        sign = 1.0 if self.approach else -1.0
-        return sign * float(self.orbital_speed_mps) * ratio * cos_el
+    def radial_velocity_mps(self, epoch_s: float = 0.0) -> float:
+        """Exact closing radial velocity ``-d(d_orb)/dt`` (`> 0` means approaching -> positive Doppler shift)."""
+        dt = 1e-4
+        d_p = float(np.linalg.norm(self.sat_enu_at(float(epoch_s) + dt)))
+        d_m = float(np.linalg.norm(self.sat_enu_at(float(epoch_s) - dt)))
+        return -(d_p - d_m) / (2.0 * dt)
 
-    def doppler_hz(self, carrier_hz: float) -> float:
-        """Classical relativistic/first-order carrier Doppler shift ``f_c * v_r / c``."""
-        return float(carrier_hz) * (self.radial_velocity_mps() / C_LIGHT_MPS)
+    def doppler_hz(self, carrier_hz: float, epoch_s: float = 0.0) -> float:
+        """Classical first-order carrier Doppler shift ``f_c * v_r(t) / c``."""
+        return float(carrier_hz) * (self.radial_velocity_mps(epoch_s=epoch_s) / C_LIGHT_MPS)
+
+    def doppler_rate_hz_s(self, carrier_hz: float, epoch_s: float = 0.0) -> float:
+        """Instantaneous Doppler rate ``d(f_D)/dt`` (Hz/s) at ``epoch_s``."""
+        dt = 1e-3
+        return (self.doppler_hz(carrier_hz, epoch_s + dt) - self.doppler_hz(carrier_hz, epoch_s - dt)) / (2.0 * dt)
 
 
 def _los_reference(table: PathTable, r_i: int, t_i: int) -> tuple[float, float]:
@@ -125,7 +166,6 @@ class OrbitalNTNChannelProvider:
         n_tx = len(transmitters)
         lam = C_LIGHT_MPS / float(carrier_hz)
         two_pi_fc = 2.0 * math.pi * float(carrier_hz)
-        vr = self.link.radial_velocity_mps()
 
         local_tbl: PathTable | None = None
         ref_tbl: PathTable | None = None
@@ -144,25 +184,24 @@ class OrbitalNTNChannelProvider:
         valid = np.zeros((n_rx, 1, n_tx, 1, n_paths), dtype=bool)
         interactions = np.zeros((1, n_rx, 1, n_tx, 1, n_paths), dtype=np.int32)
 
-        # Curved-Earth orbital slant range -> single orbital FSPL & propagation delay
-        d_orb = self.link.slant_range_m(epoch_s=epoch_s)
-        tau_orb = d_orb / C_LIGHT_MPS
+        # Curved-Earth orbital position & slant range -> single orbital FSPL & propagation delay
+        p_sat = self.link.sat_enu_at(float(epoch_s))
+        d_orb = max(1_000.0, float(np.linalg.norm(p_sat)))
         amp_orb = lam / (4.0 * math.pi * max(1.0, d_orb))
 
         for r_i, rx in enumerate(receivers):
             p_rx = np.asarray(rx.position_enu_m, dtype=np.float64)
-            # Small local receiver geometric projection delta relative to origin
-            el_rad = math.radians(float(self.link.elevation_deg))
-            u_sat = np.array([math.cos(el_rad) * math.cos(self.link.heading_rad), math.cos(el_rad) * math.sin(self.link.heading_rad), math.sin(el_rad)])
             for t_i, tx in enumerate(transmitters):
-                _ = tx
+                p_tx = np.asarray(tx.position_enu_m, dtype=np.float64)
+                p_rel = p_rx - p_tx
+                d_eff = max(1_000.0, float(np.linalg.norm(p_sat - p_rel)))
+                tau_link = d_eff / C_LIGHT_MPS
+                amp_link = lam / (4.0 * math.pi * max(1.0, d_eff))
                 if local_tbl is None or ref_tbl is None:
-                    d_eff = d_orb - float(np.dot(p_rx, u_sat))
-                    tau = d_eff / C_LIGHT_MPS
-                    amp = lam / (4.0 * math.pi * max(1.0, d_eff))
-                    phase = -two_pi_fc * tau + 2.0 * math.pi * (float(carrier_hz) * vr / C_LIGHT_MPS) * float(epoch_s)
-                    delays[r_i, 0, t_i, 0, 0] = tau
-                    coeffs[r_i, 0, t_i, 0, 0] = amp * np.exp(1j * phase)
+                    # Carrier phase -2*pi*f_c*tau(t) ALREADY encodes exact Doppler without double-counting
+                    phase = -two_pi_fc * tau_link
+                    delays[r_i, 0, t_i, 0, 0] = tau_link
+                    coeffs[r_i, 0, t_i, 0, 0] = amp_link * np.exp(1j * phase)
                     valid[r_i, 0, t_i, 0, 0] = True
                     continue
 
@@ -175,10 +214,9 @@ class OrbitalNTNChannelProvider:
                     loc_coeff = complex(local_tbl.coeff[r_i, 0, t_i, 0, p_i])
                     excess_delay = max(0.0, loc_delay - ref_delay)
                     excess_rel_gain = loc_coeff / ref_gain
-                    tau_total = tau_orb + excess_delay
-                    # Apply single orbital FSPL times local excess amplitude ratio (never local + orbital FSPL!)
-                    # Preserve local phase relative to reference LOS while shifting carrier phase by orbital delay & Doppler
-                    orb_phase = -two_pi_fc * tau_orb + 2.0 * math.pi * (float(carrier_hz) * vr / C_LIGHT_MPS) * float(epoch_s)
+                    tau_total = tau_link + excess_delay
+                    # Apply single orbital FSPL times local excess amplitude ratio; carrier phase strictly -2*pi*f_c*tau_link
+                    orb_phase = -two_pi_fc * tau_link
                     delays[r_i, 0, t_i, 0, p_i] = tau_total
                     coeffs[r_i, 0, t_i, 0, p_i] = amp_orb * excess_rel_gain * np.exp(1j * orb_phase)
                     valid[r_i, 0, t_i, 0, p_i] = True

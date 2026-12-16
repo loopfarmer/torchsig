@@ -15,7 +15,7 @@ from torchsig.content.sources import BytePayloadSource
 from torchsig.geo.channels.analytical import AnalyticalChannelProvider
 from torchsig.geo.channels.base import EndpointPose, SceneManifest
 from torchsig.geo.channels.renderer import ChannelRenderer
-from torchsig.protocols.base import EvidenceReport
+from torchsig.protocols.base import EvidenceReport, FrameEvent, StackTrace
 from torchsig.protocols.wifi.emitter import Wifi11aEmitterConfig, Wifi11aSessionEmitter
 from torchsig.protocols.wifi.phy_11a import (
     MCS_TABLE,
@@ -35,6 +35,7 @@ from torchsig.protocols.wifi.phy_11a import (
     scramble_bits,
     viterbi_decode_hard,
 )
+from torchsig.sessions.clock import SessionClock
 from torchsig.sessions.engine import SessionRenderer
 from torchsig.sessions.schemas import EmitterSpec, ReceiverSpec, SessionConfig
 from torchsig.signals.builders.wifi import (
@@ -432,3 +433,73 @@ print(json.dumps({"mcs_seqs": mcs_seqs, "session_rows": rows}))
     assert n_expected == 3
     recovered = b"".join(chunks[i] for i in range(n_expected))
     assert hashlib.sha256(recovered).hexdigest() == payload_src.sha256
+
+
+def test_wifi_11a_emitter_randomized_scrambler_and_cfo_sfo() -> None:
+    """Verify Wifi11aSessionEmitter randomizes scrambler seed per frame and decodes under +/-20 ppm CFO/SFO."""
+    payload = b"TORCHSIG_WIFI_IMPAIRMENT_CHECK_" * 3
+    mpdu = build_mac_data_frame(
+        b"\x02\x00\x00\x00\x00\x01",
+        b"\x02\x00\x00\x00\x00\x02",
+        b"\x02\x00\x00\x00\x00\xff",
+        seq_num=12,
+        payload=payload,
+    )
+    events = (
+        FrameEvent(
+            event_id="d0",
+            sender_id="sta_a",
+            recipient_id="sta_b",
+            frame_type="data",
+            start_sample_20m=0,
+            duration_samples_20m=400,
+            seq_num=12,
+            retry_of=None,
+            dropped=False,
+            frame_bytes=mpdu,
+            rate_mbps=6.0,
+        ),
+        FrameEvent(
+            event_id="d1",
+            sender_id="sta_a",
+            recipient_id="sta_b",
+            frame_type="data",
+            start_sample_20m=6000,
+            duration_samples_20m=3760,
+            seq_num=13,
+            retry_of=None,
+            dropped=False,
+            frame_bytes=mpdu,
+            rate_mbps=6.0,
+        ),
+    )
+    trace = StackTrace(
+        trace_id="test_wifi_imp",
+        sample_rate_hz=20_000_000.0,
+        events=events,
+        payload_sha256=hashlib.sha256(payload).hexdigest(),
+    )
+    cfg_a = Wifi11aEmitterConfig(emitter_id="ap_rnd", band_mode="80211g", center_freq_hz=2_437_000_000.0)
+    em_a = Wifi11aSessionEmitter(cfg_a, trace)
+    assert em_a.config.scrambler_seed is None
+    assert len(em_a._bursts) == 3
+    b1 = em_a._bursts[1][2]
+    b2 = em_a._bursts[2][2]
+    assert not np.allclose(b1, b2)
+
+    # +/-20 ppm CFO (+48.74 kHz @ 2.437 GHz) and -20 ppm SFO still decode cleanly
+    cfg_imp = Wifi11aEmitterConfig(
+        emitter_id="ap_imp",
+        band_mode="80211g",
+        center_freq_hz=2_437_000_000.0,
+        carrier_offset_hz=48_740.0,
+        sfo_ppm=-20.0,
+        include_beacon=False,
+    )
+    em_imp = Wifi11aSessionEmitter(cfg_imp, trace)
+    s0, s1, _, _ = em_imp._bursts[0]
+    iq, _, _ = em_imp.render_block(0, em_imp.total_required_samples(), em_imp.initial_state(1), SessionClock(20_000_000))
+    parsed = _decode_wifi_11a_ppdu(iq[s0 : min(iq.size, s1 + 120)])
+    assert parsed is not None
+    assert parsed["fcs_ok"]
+    assert parsed["payload"] == payload

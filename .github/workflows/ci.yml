@@ -58,7 +58,6 @@ jobs:
           make install
       - name: Run ruff
         run: ruff check .
-        continue-on-error: true
 
   pytest:
     runs-on: ubuntu-24.04

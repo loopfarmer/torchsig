@@ -191,7 +191,7 @@ def main() -> int:
         )
         cases.append(("wifi_11g_udp_20m", 2_437_000_000.0, 20_000_000.0, iq_wifi))
 
-        # 6-7. GPS L1 C/A clean (-125 dBm) & strong adjacent blocker (-15 dBm @ +500 kHz)
+        # 6-7. GPS L1 C/A clean (-125 dBm) & blocker power ladder (-80..-15 dBm @ +500 kHz, single shift)
         fs_gps = 4_092_000.0
         n_gps = 32_768
         gps_em = GPSL1CAEmitter(GPSL1CAConfig("gps_prn1", prn=1, native_sample_rate_hz=fs_gps, doppler_hz=1200.0))
@@ -209,15 +209,18 @@ def main() -> int:
         iq_gps_clean = _unit_rms(ReceiverChain(rx_gps_cfg).process_components({"gps_prn1": weak_gps}).iq)
         cases.append(("gps_l1ca_clean_4p092m", GPS_L1_CARRIER_HZ, fs_gps, iq_gps_clean))
 
-        t_g = np.arange(n_gps, dtype=np.float64) / fs_gps
-        blocker = math.sqrt(dbm_to_watts(-15.0)) * np.exp(2j * np.pi * 500_000.0 * t_g)
-        iq_gps_blk = _unit_rms(
-            ReceiverChain(rx_gps_cfg).process_components(
-                {"gps_prn1": weak_gps, "blocker": blocker},
-                component_freqs_hz={"gps_prn1": GPS_L1_CARRIER_HZ, "blocker": GPS_L1_CARRIER_HZ + 500_000.0},
-            ).iq
-        )
-        cases.append(("gps_l1ca_with_blocker", GPS_L1_CARRIER_HZ, fs_gps, iq_gps_blk))
+        ones_blk = np.ones(n_gps, dtype=np.complex128)
+        for blk_dbm in (-80, -70, -60, -50, -40, -30, -25, -20, -15):
+            blocker = math.sqrt(dbm_to_watts(float(blk_dbm))) * ones_blk
+            iq_gps_blk = _unit_rms(
+                ReceiverChain(rx_gps_cfg).process_components(
+                    {"gps_prn1": weak_gps, "blocker": blocker},
+                    component_freqs_hz={"gps_prn1": GPS_L1_CARRIER_HZ, "blocker": GPS_L1_CARRIER_HZ + 500_000.0},
+                ).iq
+            )
+            default_blocker_dbm = -15
+            tag = "gps_l1ca_with_blocker" if blk_dbm == default_blocker_dbm else f"gps_l1ca_blocker_{blk_dbm}dbm"
+            cases.append((tag, GPS_L1_CARRIER_HZ, fs_gps, iq_gps_blk))
 
         for name, fc_hz, fs_hz, iq_c64 in cases:
             eng.reset_stream_state()

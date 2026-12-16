@@ -1,28 +1,28 @@
 # Pinned multi-protocol independent decoder environment for TorchSig interop verification.
-# Used for FM/RDS (gr-rds, redsea) and IEEE 802.11a/g (gr-ieee802-11, tshark) verification.
-FROM ubuntu:24.04
+# Used for FM/RDS, 802.11a/g, LoRa, Iridium, ADS-B, AIS, 433 MHz OOK, 5G NR, and GPS verification.
+FROM ubuntu:24.04@sha256:b70dd3c4c01054b2d52f59986b17a9b070612a0a8eee1bc8a8dde885bd120e18
 
 ENV DEBIAN_FRONTEND=noninteractive
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
-    cmake \
-    ffmpeg \
+    cmake=3.28.3-1build7 \
+    ffmpeg=7:6.1.1-3ubuntu5 \
     g++ \
     git \
-    gnuradio \
-    gnuradio-dev \
-    gr-rds \
+    gnuradio=3.10.9.2-1.1ubuntu2 \
+    gnuradio-dev=3.10.9.2-1.1ubuntu2 \
+    gr-rds=3.10-1build13 \
     libboost-all-dev \
     libfmt-dev \
     libgmp-dev \
     libitpp-dev \
-    libliquid-dev \
+    libliquid-dev=1.6.0-3 \
     libsndfile1-dev \
     libspdlog-dev \
-    libvolk-dev \
-    meson \
-    ninja-build \
+    libvolk-dev=3.1.2-1.1build1 \
+    meson=1.3.2-1ubuntu1 \
+    ninja-build=1.11.1-2 \
     nlohmann-json3-dev \
     pkg-config \
     pybind11-dev \
@@ -32,7 +32,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     python3-scipy \
     python3-yaml \
     sox \
-    tshark \
+    tshark=4.2.2-1.1build3 \
     && rm -rf /var/lib/apt/lists/*
 
 # Build pinned redsea (RDS decoder) from source via Meson
@@ -71,11 +71,11 @@ RUN git clone --branch maint-3.10 https://github.com/bastibl/gr-ieee802-11.git /
     rm -rf /opt/gr-ieee802-11
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        dump1090-mutability \
-        gnss-sdr \
+        dump1090-mutability=1.15~20180310.4a16df3+dfsg-8.1build1 \
+        gnss-sdr=0.0.19-1build3 \
         python3-pip \
-        rtl-433 && \
-    pip3 install --no-cache-dir --break-system-packages pyais && \
+        rtl-433=23.11-1build1 && \
+    pip3 install --no-cache-dir --break-system-packages pyais==3.3.1 crcmod==1.7 && \
     rm -rf /var/lib/apt/lists/*
 
 RUN pip3 install --no-cache-dir --break-system-packages py3gpp==0.6.0 && \

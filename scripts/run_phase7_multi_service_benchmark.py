@@ -448,11 +448,14 @@ def _bench_gr_iridium(tmp_dir: Path) -> dict[str, Any]:
     sc = SessionConfig("p7_ir_dk", 7011, duration_s, (EmitterSpec("ir_dk", "satellite.iridium.ring_alert", IRIDIUM_RA_CARRIER_HZ, fs),), (ReceiverSpec("rx0", IRIDIUM_RA_CARRIER_HZ, fs),))
     iq = SessionRenderer(sc, {"ir_dk": IridiumRingAlertEmitter("ir_dk", cfg)}).render_chunks("rx0", n_tot, n_tot)[0].post_rx_iq
     (tmp_dir / "iridium.cf32").write_bytes(iq.tobytes())
-    res = run_in_interop_container(["iridium-extractor", "-o", "-f", "cf32_le", "-r", "500000", "-c", "1626270833", "/workspace/iridium.cf32"], workdir_mount=tmp_dir)
-    raw_lines = [ln.strip() for ln in res.stdout.splitlines() if ln.strip().startswith("RAW:")]
-    uw_ok = bool(raw_lines) and raw_lines[0].split()[-1].startswith("001100000011000011110011")
-    passed = res.returncode == 0 and len(raw_lines) >= 2 and uw_ok  # noqa: PLR2004
-    return {"decoder": "gr-iridium", "passed": passed, "wall_s": time.perf_counter() - t0, "details": {"raw_bursts": len(raw_lines), "uw_matched": uw_ok}}
+    res = run_in_interop_container(
+        ["bash", "-lc", "iridium-extractor -o -f cf32_le -r 500000 -c 1626270833 /workspace/iridium.cf32 | python3 /opt/iridium-toolkit/iridium-parser.py -p"],
+        workdir_mount=tmp_dir,
+    )
+    ira_lines = [ln.strip() for ln in res.stdout.splitlines() if ln.strip().startswith("IRA:")]
+    ira_ok = bool(ira_lines) and ("sat:" in ira_lines[0] and "beam:17" in ira_lines[0] and "{OK}" in ira_lines[0])
+    passed = res.returncode == 0 and len(ira_lines) >= 2 and ira_ok  # noqa: PLR2004
+    return {"decoder": "gr-iridium+iridium-parser", "passed": passed, "wall_s": time.perf_counter() - t0, "details": {"ira_bursts": len(ira_lines), "ira_ok": ira_ok}}
 
 
 def _bench_py3gpp(tmp_dir: Path) -> dict[str, Any]:
@@ -467,39 +470,46 @@ def _bench_py3gpp(tmp_dir: Path) -> dict[str, Any]:
     script = """
 import json, numpy as np, py3gpp
 iq = np.fromfile("/workspace/nr.cf32", dtype=np.complex64).astype(np.complex128)
-n_fft, cp_other = 256, 18
-sym_len = n_fft + cp_other
+n_fft, cp0, cp_rest = 256, 22, 18
+sym0_len = n_fft + cp0
+sym_len = n_fft + cp_rest
 k_pss = 8 + np.arange(56, 56 + 127)
 ref_grid = np.zeros((3, n_fft), dtype=np.complex128)
 for nid2 in range(3):
     ref_grid[nid2, k_pss] = py3gpp.nrPSS(nid2)
 ref_t = np.fft.ifft(np.fft.ifftshift(ref_grid, axes=1), axis=1)
 best_nid2, best_start, best_sc = -1, 0, -1.0
-for s0 in range(0, max(1, iq.size - 4 * sym_len), 16):
-    seg = iq[s0 + cp_other : s0 + sym_len]
+for s0 in range(0, max(1, iq.size - sym0_len - 3 * sym_len), 16):
+    seg = iq[s0 + cp0 : s0 + sym0_len]
     for nid2 in range(3):
         sc = float(np.abs(np.vdot(ref_t[nid2], seg)))
         if sc > best_sc:
             best_sc, best_nid2, best_start = sc, nid2, s0
 fine_start, best_f = best_start, -1.0
-for s0 in range(max(0, best_start - 16), min(iq.size - 4 * sym_len, best_start + 17)):
-    sc = float(np.abs(np.vdot(ref_t[best_nid2], iq[s0 + cp_other : s0 + sym_len])))
+for s0 in range(max(0, best_start - 16), min(iq.size - sym0_len - 3 * sym_len, best_start + 17)):
+    sc = float(np.abs(np.vdot(ref_t[best_nid2], iq[s0 + cp0 : s0 + sym0_len])))
     if sc > best_f:
         best_f, fine_start = sc, s0
-sym0 = np.fft.fftshift(np.fft.fft(iq[fine_start + cp_other : fine_start + sym_len]))
-h_est = np.mean(sym0[k_pss] * np.conj(py3gpp.nrPSS(best_nid2)))
-sym2 = np.fft.fftshift(np.fft.fft(iq[fine_start + 2 * sym_len + cp_other : fine_start + 3 * sym_len])) * np.conj(h_est)
-sss_rx = sym2[k_pss]
+burst = iq[fine_start : fine_start + sym0_len + 3 * sym_len]
+grid = py3gpp.nrOFDMDemodulate(waveform=burst, nrb=20, scs=30, initialNSlot=0, SampleRate=7680000)
+h_est = np.mean(grid[56:56+127, 0] * np.conj(py3gpp.nrPSS(best_nid2)))
+sss_rx = grid[56:56+127, 2] * np.conj(h_est)
 best_nid1 = max(range(336), key=lambda nid1: float(np.real(np.vdot(py3gpp.nrSSS(3 * nid1 + best_nid2), sss_rx))))
-print(json.dumps({"n_id_2": best_nid2, "n_id_1": best_nid1, "pci": 3 * best_nid1 + best_nid2}))
+det_pci = 3 * best_nid1 + best_nid2
+dmrs_ref = py3gpp.nrPBCHDMRS(det_pci, 0)
+sc_idx, sym_idx = py3gpp.nrPBCHDMRSIndices(det_pci, style="python")
+dmrs_rx = np.array([grid[sc_i, sy_i] for sc_i, sy_i in zip(sc_idx, sym_idx)], dtype=np.complex128) * np.conj(h_est)
+dmrs_corr = float(abs(np.vdot(dmrs_ref, dmrs_rx)) / (np.linalg.norm(dmrs_ref) * max(1e-12, np.linalg.norm(dmrs_rx))))
+print(json.dumps({"n_id_2": best_nid2, "n_id_1": best_nid1, "pci": det_pci, "dmrs_corr": dmrs_corr}))
 """
     (tmp_dir / "verify_nr.py").write_text(script, encoding="utf-8")
     res = run_in_interop_container(["python3", "/workspace/verify_nr.py"], workdir_mount=tmp_dir)
     passed = False
     details: dict[str, Any] = {"pci": -1}
     if res.returncode == 0 and res.stdout.strip():
+        min_dmrs_corr = 0.95
         details = json.loads(res.stdout.strip().splitlines()[-1])
-        passed = details.get("pci") == 3 * n_id_1 + n_id_2
+        passed = details.get("pci") == 3 * n_id_1 + n_id_2 and float(details.get("dmrs_corr", 0.0)) >= min_dmrs_corr
     return {"decoder": "py3gpp", "passed": passed, "wall_s": time.perf_counter() - t0, "details": details}
 
 

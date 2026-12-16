@@ -19,7 +19,7 @@ from torchsig.geo.channels.sionna_rt import SionnaRTChannelProvider
 
 def test_sionna_rt_freespace_planes_nopath_and_cache(tmp_path: Path) -> None:
     provider = SionnaRTChannelProvider(
-        variant="llvm_ad_mono_polarized",
+        variant="auto",
         max_depth=1,
         samples_per_src=16384,
         seed=17,

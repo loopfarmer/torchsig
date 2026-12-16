@@ -61,6 +61,8 @@ class AMBroadcastConfig:
     ref_peak: float = 1.0
     carrier_amplitude: float = 1.0
     hilbert_taps: int | None = None
+    audio_compressor: bool = False
+    nrsc_mask: bool = False
 
     def __post_init__(self) -> None:
         """Validate AM/SSB broadcast parameters."""
@@ -92,10 +94,18 @@ class AMBroadcastEmitter:
         self._audio_sr = float(audio_source.sample_rate_hz)
 
         # Bandpass audio conditioning within Nyquist of both source and RF baseband grid
-        hi_limit = min(float(config.audio_high_hz), 0.45 * min(self._audio_sr, self.native_sample_rate_hz))
+        default_hi = 9_500.0 if config.nrsc_mask else float(config.audio_high_hz)
+        hi_limit = min(max(float(config.audio_high_hz), default_hi) if config.nrsc_mask else float(config.audio_high_hz), 0.45 * min(self._audio_sr, self.native_sample_rate_hz))
         lo_limit = max(30.0, min(float(config.audio_low_hz), 0.5 * hi_limit))
-        sos_bp = sp_signal.butter(4, [lo_limit, hi_limit], btype="bandpass", fs=self._audio_sr, output="sos")
+        sos_bp = sp_signal.butter(6 if config.nrsc_mask else 4, [lo_limit, hi_limit], btype="bandpass", fs=self._audio_sr, output="sos")
         self._bp_proto = StatefulIIRFilter(sos_bp)
+        self._nrsc_pre_sos: np.ndarray | None = None
+        if config.nrsc_mask:
+            # 75 us NRSC-1 MW high-frequency boost filter in audio domain (discrete bilinear)
+            tau = 75e-6
+            b_pre, a_pre = sp_signal.bilinear([tau, 1.0], [tau * 0.15, 1.0], fs=self._audio_sr)
+            self._nrsc_pre_sos = sp_signal.tf2sos(b_pre, a_pre)
+        self._nrsc_proto = StatefulIIRFilter(self._nrsc_pre_sos) if self._nrsc_pre_sos is not None else None
         self._res_proto = StatefulRationalResampler(round(self._audio_sr), round(self.native_sample_rate_hz))
         hilb_taps = (
             int(config.hilbert_taps)
@@ -113,9 +123,11 @@ class AMBroadcastEmitter:
         return {
             "seed": int(seed),
             "bp": self._bp_proto.snapshot(),
+            "nrsc": None if self._nrsc_proto is None else self._nrsc_proto.snapshot(),
             "res": self._res_proto.snapshot(),
             "delay": self._delay_proto.snapshot(),
             "hilb": self._hilb_proto.snapshot(),
+            "comp_env": 0.25,
         }
 
     def render_block(
@@ -130,17 +142,31 @@ class AMBroadcastEmitter:
         res.restore(state["res"])
         bp = StatefulIIRFilter(self._bp_proto.sos)
         bp.restore(state["bp"])
+        nrsc = StatefulIIRFilter(self._nrsc_pre_sos) if self._nrsc_pre_sos is not None else None
+        if nrsc is not None and state.get("nrsc") is not None:
+            nrsc.restore(state["nrsc"])
         delay_fir = StatefulFIRFilter(self._h_real)
         hilb_fir = StatefulFIRFilter(self._h_hilb)
         delay_fir.restore(state["delay"])
         hilb_fir.restore(state["hilb"])
 
-        in_start = res._global_in_idx  # noqa: SLF001 - exact input stream offset
+        in_start = res.input_cursor
         in_count = res.required_input_count(num_samples)
+        comp_env = float(state.get("comp_env", 0.25))
         if in_count > 0:
             pcm = self.audio_source.read_frames(in_start, in_count)
             mono = pcm[:, 0].astype(np.float64) if pcm.shape[1] == 1 else np.mean(pcm.astype(np.float64), axis=1)
             mono_bp = bp.process(mono)
+            if nrsc is not None:
+                mono_bp = nrsc.process(mono_bp)
+            if self.config.audio_compressor:
+                # Optimod-style broadcast dynamics leveling + soft clipper
+                a_c = 1.0 - math.exp(-1.0 / max(1.0, 0.025 * self._audio_sr))
+                p_au = mono_bp * mono_bp
+                env_a, comp_env = sp_signal.lfilter([a_c], [1.0, -(1.0 - a_c)], p_au, zi=np.array([(1.0 - a_c) * comp_env]))
+                comp_env = float(env_a[-1]) if env_a.size else comp_env
+                gain_a = np.minimum(4.5, 0.35 / np.sqrt(np.maximum(env_a, 1e-6)))
+                mono_bp = np.tanh(mono_bp * gain_a * 1.35)
         else:
             mono_bp = np.empty(0, dtype=np.float64)
 
@@ -176,8 +202,10 @@ class AMBroadcastEmitter:
         next_state = {
             "seed": state["seed"],
             "bp": bp.snapshot(),
+            "nrsc": None if nrsc is None else nrsc.snapshot(),
             "res": res.snapshot(),
             "delay": delay_fir.snapshot(),
             "hilb": hilb_fir.snapshot(),
+            "comp_env": comp_env,
         }
         return iq, next_state, events

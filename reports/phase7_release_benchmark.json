@@ -1,5 +1,5 @@
 {
-  "generated_utc": "2026-12-16T15:16:28.944071+00:00",
+  "generated_utc": "2026-12-16T20:14:42.298294+00:00",
   "open_iq_corpus": {
     "collection_id": "open_iq_bench_v1",
     "asset_count": 4,
@@ -44,7 +44,7 @@
     {
       "decoder": "redsea",
       "passed": true,
-      "wall_s": 0.9898714169976301,
+      "wall_s": 1.5869713749852963,
       "details": {
         "groups": 49,
         "pi": "0x2026",
@@ -55,7 +55,7 @@
     {
       "decoder": "gr-ieee802-11+tshark",
       "passed": true,
-      "wall_s": 2.5907484999625012,
+      "wall_s": 2.6355667920433916,
       "details": {
         "frames": 4,
         "ssids": [
@@ -68,7 +68,7 @@
     {
       "decoder": "dump1090-mutability",
       "passed": true,
-      "wall_s": 0.5200695000239648,
+      "wall_s": 0.5664806669810787,
       "details": {
         "icao24": "ABCDEF",
         "callsign": "TORCH77"
@@ -77,7 +77,7 @@
     {
       "decoder": "pyais",
       "passed": true,
-      "wall_s": 0.45285783300641924,
+      "wall_s": 0.47164016601163894,
       "details": {
         "count": 3,
         "mmsi": 366123456,
@@ -87,7 +87,7 @@
     {
       "decoder": "rtl_433",
       "passed": true,
-      "wall_s": 0.3720649999449961,
+      "wall_s": 0.4228044589981437,
       "details": {
         "time": "@0.010000s",
         "model": "Nexus-TH",
@@ -101,7 +101,7 @@
     {
       "decoder": "gnss-sdr",
       "passed": true,
-      "wall_s": 58.42365599999903,
+      "wall_s": 58.81146900000749,
       "details": {
         "prn": 1,
         "tracking_started": true
@@ -110,29 +110,30 @@
     {
       "decoder": "gr-lora_sdr",
       "passed": true,
-      "wall_s": 0.4821867920109071,
+      "wall_s": 0.6664457499864511,
       "details": {
         "crc_valid": true,
         "payload_matched": true
       }
     },
     {
-      "decoder": "gr-iridium",
+      "decoder": "gr-iridium+iridium-parser",
       "passed": true,
-      "wall_s": 54.71801895898534,
+      "wall_s": 55.650553832994774,
       "details": {
-        "raw_bursts": 4,
-        "uw_matched": true
+        "ira_bursts": 4,
+        "ira_ok": true
       }
     },
     {
       "decoder": "py3gpp",
       "passed": true,
-      "wall_s": 1.0956149169942364,
+      "wall_s": 1.1150657089892775,
       "details": {
         "n_id_2": 2,
         "n_id_1": 167,
-        "pci": 503
+        "pci": 503,
+        "dmrs_corr": 0.9998589950362612
       }
     }
   ],
@@ -140,23 +141,23 @@
     {
       "service": "iot.lora.css",
       "passed": true,
-      "wall_s": 0.01700145797803998
+      "wall_s": 0.014709042035974562
     },
     {
       "service": "satellite.iridium.ring_alert",
       "passed": true,
-      "wall_s": 0.0021950830123387277
+      "wall_s": 0.0024024590384215117
     },
     {
       "service": "cellular.nr.ssb",
       "passed": true,
-      "wall_s": 0.021877167047932744,
+      "wall_s": 0.2578717910218984,
       "pci": 503
     },
     {
       "service": "orbital_ntn",
       "passed": true,
-      "wall_s": 0.0004183750133961439
+      "wall_s": 0.0004157919902354479
     }
   ],
   "all_passed": true

@@ -188,11 +188,13 @@ def test_nr_ssb_streaming_parity_and_pci_detection(n_id_1: int, n_id_2: int) -> 
         n_id_2=n_id_2,
         ssb_period_s=0.005,
         center_freq_hz=NR_SSB_DEFAULT_CARRIER_HZ,
+        carrier_offset_hz=2_500.0 if n_id_2 == 1 else 0.0,
         amplitude=0.85,
         noise_std=0.01,
     )
     emitter = NRSSBEmitter("gnb_0", cfg)
     fs = emitter.native_sample_rate_hz
+    assert fs == 7_680_000.0
     duration_s = 0.006
     total_samples = round(duration_s * fs)
     sess_cfg = SessionConfig(
@@ -208,20 +210,29 @@ def test_nr_ssb_streaming_parity_and_pci_detection(n_id_1: int, n_id_2: int) -> 
     assert float(np.max(np.abs(one_shot.post_rx_iq - chunked))) <= 1e-5
 
     det = detect_nr_ssb_pci(one_shot.post_rx_iq, fs)
+    assert det["detected"]
     assert det["n_id_2"] == n_id_2
     assert det["n_id_1"] == n_id_1
     assert det["pci"] == expected_pci
     assert det["sss_peak_to_median_db"] >= 12.0
 
+    # Pure AWGN check: normalized threshold must reject noise-only captures
+    if n_id_1 == 0:
+        rng = np.random.default_rng(88)
+        awgn = (rng.normal(0.0, 0.05, total_samples) + 1j * rng.normal(0.0, 0.05, total_samples)).astype(np.complex64)
+        det_noise = detect_nr_ssb_pci(awgn, fs)
+        assert not det_noise["detected"]
+
 
 @pytest.mark.skipif(not docker_available() or not image_available(), reason="Docker daemon or torchsig-interop image unavailable")
 def test_iridium_docker_gr_iridium_extract(tmp_path: Path) -> None:
-    """Verify IridiumRingAlertEmitter IQ is detected and DQPSK-extracted by gr-iridium inside Docker."""
+    """Verify IridiumRingAlertEmitter IQ parses end-to-end via gr-iridium -> iridium-parser.py -p (IRA zero BCH errs)."""
     fs = 500_000.0
     duration_s = 1.4
     total_samples = round(duration_s * fs)
-    payload = b"TORCHSIG_IRIDIUM_RA_FRAME_0123456789ABCD"
+    payload = b"TORCHSIG_IRIDIUM_RA_FRAME_012345"
     cfg = IridiumRingAlertConfig(
+        sat_id=42,
         beam_id=17,
         payload=payload,
         burst_period_s=0.20,
@@ -242,43 +253,42 @@ def test_iridium_docker_gr_iridium_extract(tmp_path: Path) -> None:
     (tmp_path / "iridium.cf32").write_bytes(iq.tobytes())
 
     res = run_in_interop_container(
-        ["iridium-extractor", "-o", "-f", "cf32_le", "-r", "500000", "-c", "1626270833", "/workspace/iridium.cf32"],
+        [
+            "bash",
+            "-lc",
+            "iridium-extractor -o -f cf32_le -r 500000 -c 1626270833 /workspace/iridium.cf32 | python3 /opt/iridium-toolkit/iridium-parser.py -p",
+        ],
         workdir_mount=tmp_path,
     )
-    assert res.returncode == 0, f"iridium-extractor failed: stdout={res.stdout}\nstderr={res.stderr}"
-    raw_lines = [ln.strip() for ln in res.stdout.splitlines() if ln.strip().startswith("RAW:")]
+    assert res.returncode == 0, f"iridium-extractor/parser failed: stdout={res.stdout}\nstderr={res.stderr}"
+    ira_lines = [ln.strip() for ln in res.stdout.splitlines() if ln.strip().startswith("IRA:")]
     min_bursts = 2
-    assert len(raw_lines) >= min_bursts, f"Too few RAW lines extracted: {res.stdout}\n{res.stderr}"
-    bitstream = raw_lines[0].split()[-1]
-    assert bitstream.startswith("001100000011000011110011")
-
-    # Invert gr-iridium DQPSK bitstream (`imap=[0,1,3,2]` as in iridium-toolkit bitsparser.de_dqpsk)
-    imap = (0, 1, 3, 2)
-    syms = [imap[int(bitstream[idx]) * 2 + int(bitstream[idx + 1])] for idx in range(0, len(bitstream) - 1, 2)]
-    for idx in range(1, len(syms)):
-        syms[idx] = (syms[idx - 1] + syms[idx]) % 4
-    assert syms[:12] == [0, 2, 2, 2, 2, 0, 0, 0, 2, 0, 0, 2]
-    data_syms = syms[12:]
-    raw_bytes = bytes(
-        (data_syms[4 * i] << 6) | (data_syms[4 * i + 1] << 4) | (data_syms[4 * i + 2] << 2) | data_syms[4 * i + 3]
-        for i in range(len(data_syms) // 4)
-    )
-    pay_len = raw_bytes[0]
-    assert raw_bytes[1 : 1 + pay_len] == payload
+    assert len(ira_lines) >= min_bursts, f"Too few IRA parsed lines: {res.stdout}\n{res.stderr}"
+    assert "sat:042" in ira_lines[0] or "sat:42" in ira_lines[0]
+    assert "beam:17" in ira_lines[0]
+    assert "{OK}" in ira_lines[0]
+    decoded_py = decode_iridium_ring_alert(iq, fs)
+    assert len(decoded_py) >= min_bursts
+    assert decoded_py[0]["sat_id"] == 42
+    assert decoded_py[0]["beam_id"] == 17
+    assert decoded_py[0]["payload"] == payload
 
 
 @pytest.mark.skipif(not docker_available() or not image_available(), reason="Docker daemon or torchsig-interop image unavailable")
 def test_nr_ssb_docker_py3gpp_verify(tmp_path: Path) -> None:
-    """Verify NRSSBEmitter IQ matches 3GPP TS 38.211 PSS/SSS generated independently by py3gpp inside Docker."""
+    """Verify NRSSBEmitter 30 kHz contiguous IQ via py3gpp.nrOFDMDemodulate + PSS/SSS/PBCH-DMRS + DC-skip negative control."""
     n_id_1 = 167
     n_id_2 = 2
+    pci = 3 * n_id_1 + n_id_2
     cfg = NRSSBConfig(
         n_id_1=n_id_1,
         n_id_2=n_id_2,
-        ssb_period_s=0.005,
+        ssb_period_s=0.01,
+        scs_hz=30_000.0,
+        i_bar_ssb=0,
         center_freq_hz=NR_SSB_DEFAULT_CARRIER_HZ,
         amplitude=0.9,
-        noise_std=0.005,
+        noise_std=0.0,
     )
     emitter = NRSSBEmitter("gnb_dk", cfg)
     fs = emitter.native_sample_rate_hz
@@ -293,72 +303,81 @@ def test_nr_ssb_docker_py3gpp_verify(tmp_path: Path) -> None:
     iq = SessionRenderer(sess_cfg, {"gnb_dk": emitter}).render_chunks("ue_0", total_samples, total_samples)[0].post_rx_iq
     (tmp_path / "nr_ssb.cf32").write_bytes(iq.tobytes())
 
+    # Negative control: deliberately split subcarriers across DC null (-120..-1, +1..+120)
+    from torchsig.protocols.cellular.lte_nr_ssb import _ssb_bins
+
+    iq_c128 = iq.astype(np.complex128).copy()
+    start_est = int(detect_nr_ssb_pci(iq, fs)["sample_start"])
+    off = start_est
+    bad_chunks = []
+    dc_skip_bins = _ssb_bins(dc_null=True)
+    contig_bins = _ssb_bins(dc_null=False)
+    for cp in (22, 18, 18, 18):
+        sym = iq_c128[off + cp : off + cp + 256]
+        spec = np.fft.fft(sym)
+        bad_spec = np.zeros_like(spec)
+        bad_spec[dc_skip_bins] = spec[contig_bins]
+        t_bad = np.fft.ifft(bad_spec)
+        bad_chunks.append(np.concatenate([t_bad[-cp:], t_bad]))
+        off += cp + 256
+    iq_bad = iq_c128.copy()
+    iq_bad[start_est : start_est + 22 + 18 * 3 + 4 * 256] = np.concatenate(bad_chunks)
+    (tmp_path / "nr_ssb_dcskip.cf32").write_bytes(iq_bad.astype(np.complex64).tobytes())
+
     verify_py = """
 import json
 import numpy as np
 import py3gpp
 
-iq = np.fromfile("/workspace/nr_ssb.cf32", dtype=np.complex64).astype(np.complex128)
-n_fft = 256
-cp_other = 18
-sym_len = n_fft + cp_other
-n_sym = 4
-ssb_len = n_sym * sym_len
-active = 240
-first_sc = (n_fft - active) // 2
-k_pss = first_sc + np.arange(56, 56 + 127)
-k_sss = first_sc + np.arange(56, 56 + 127)
-
-# Locate best PSS (n_id_2 in 0..2) across frame
-ref_grid = np.zeros((3, n_fft), dtype=np.complex128)
-for nid2 in range(3):
-    ref_grid[nid2, k_pss] = py3gpp.nrPSS(nid2)
-ref_t = np.fft.ifft(np.fft.ifftshift(ref_grid, axes=1), axis=1)
-ref_sym = np.concatenate([ref_t[:, -cp_other:], ref_t], axis=1)
-
-best_nid2 = -1
-best_start = 0
-best_score = -1.0
-for s0 in range(0, max(1, iq.size - ssb_len), 16):
-    seg = iq[s0 + cp_other : s0 + sym_len]
+def analyze(path):
+    iq = np.fromfile(path, dtype=np.complex64).astype(np.complex128)
+    n_fft, cp0, cp_rest = 256, 22, 18
+    k_pss = 8 + np.arange(56, 56 + 127)
+    ref_grid = np.zeros((3, n_fft), dtype=np.complex128)
     for nid2 in range(3):
-        score = float(np.abs(np.vdot(ref_t[nid2], seg)))
-        if score > best_score:
-            best_score = score
-            best_nid2 = nid2
-            best_start = s0
+        ref_grid[nid2, k_pss] = py3gpp.nrPSS(nid2)
+    ref_t = np.fft.ifft(np.fft.ifftshift(ref_grid, axes=1), axis=1)
 
-# Fine alignment around best_start
-fine_start = best_start
-best_fine = -1.0
-for s0 in range(max(0, best_start - 16), min(iq.size - ssb_len, best_start + 17)):
-    seg = iq[s0 + cp_other : s0 + sym_len]
-    score = float(np.abs(np.vdot(ref_t[best_nid2], seg)))
-    if score > best_fine:
-        best_fine = score
-        fine_start = s0
+    best_nid2, best_start, best_sc = -1, 0, -1.0
+    sym0_len = n_fft + cp0
+    for s0 in range(0, max(1, iq.size - 4 * (n_fft + cp_rest)), 16):
+        sc = float(np.abs(np.vdot(ref_t[2], iq[s0 + cp0 : s0 + sym0_len])))
+        for nid2 in range(3):
+            s = float(np.abs(np.vdot(ref_t[nid2], iq[s0 + cp0 : s0 + sym0_len])))
+            if s > best_sc:
+                best_sc, best_nid2, best_start = s, nid2, s0
+    fine_start, best_f = best_start, -1.0
+    for s0 in range(max(0, best_start - 16), min(iq.size - 4 * (n_fft + cp_rest), best_start + 17)):
+        s = float(np.abs(np.vdot(ref_t[best_nid2], iq[s0 + cp0 : s0 + sym0_len])))
+        if s > best_f:
+            best_f, fine_start = s, s0
 
-sym0 = np.fft.fftshift(np.fft.fft(iq[fine_start + cp_other : fine_start + sym_len]))
-h_est = np.mean(sym0[k_pss] * np.conj(py3gpp.nrPSS(best_nid2)))
-sym2_t = iq[fine_start + 2 * sym_len + cp_other : fine_start + 3 * sym_len]
-sym2 = np.fft.fftshift(np.fft.fft(sym2_t)) * np.conj(h_est)
-sss_rx = sym2[k_sss]
+    burst = iq[fine_start : fine_start + sym0_len + 3 * (n_fft + cp_rest)]
+    grid = py3gpp.nrOFDMDemodulate(waveform=burst, nrb=20, scs=30, initialNSlot=0, SampleRate=7680000)
+    # 240 SSB subcarriers lie contiguously at rows [0..239] inside 20*12 = 240 RB grid!
+    h_est = np.mean(grid[56:56+127, 0] * np.conj(py3gpp.nrPSS(best_nid2)))
+    grid_eq = grid[:, :4] * (np.conj(h_est) / max(1e-12, abs(h_est)))
+    sss_rx = grid_eq[56:56+127, 2]
+    best_nid1 = max(range(336), key=lambda n1: float(np.real(np.vdot(py3gpp.nrSSS(3 * n1 + best_nid2), sss_rx))))
+    det_pci = 3 * best_nid1 + best_nid2
 
-best_nid1 = -1
-best_sss = -1.0
-for nid1 in range(336):
-    cand = py3gpp.nrSSS(3 * nid1 + best_nid2)
-    sc = float(np.real(np.vdot(cand, sss_rx)))
-    if sc > best_sss:
-        best_sss = sc
-        best_nid1 = nid1
+    dmrs_ref = py3gpp.nrPBCHDMRS(det_pci, 0)
+    sc_idx, sym_idx = py3gpp.nrPBCHDMRSIndices(det_pci, style="python")
+    dmrs_rx = np.array([grid_eq[sc_i, sy_i] for sc_i, sy_i in zip(sc_idx, sym_idx)], dtype=np.complex128)
+    dmrs_corr = float(abs(np.vdot(dmrs_ref, dmrs_rx)) / (np.linalg.norm(dmrs_ref) * max(1e-12, np.linalg.norm(dmrs_rx))))
+    dmrs_capture = float(np.linalg.norm(dmrs_rx) / max(1e-12, np.linalg.norm(dmrs_ref)))
+    return {"n_id_2": best_nid2, "n_id_1": best_nid1, "pci": det_pci, "dmrs_corr": dmrs_corr, "dmrs_capture": dmrs_capture}
 
-print(json.dumps({"n_id_2": best_nid2, "n_id_1": best_nid1, "pci": 3 * best_nid1 + best_nid2}))
+pos = analyze("/workspace/nr_ssb.cf32")
+neg = analyze("/workspace/nr_ssb_dcskip.cf32")
+print(json.dumps({"pos": pos, "neg": neg}))
 """
     (tmp_path / "verify_nr.py").write_text(verify_py, encoding="utf-8")
     res = run_in_interop_container(["python3", "/workspace/verify_nr.py"], workdir_mount=tmp_path)
     assert res.returncode == 0, f"py3gpp verify failed: {res.stdout}\n{res.stderr}"
     parsed = json.loads(res.stdout.strip().splitlines()[-1])
-    assert parsed["n_id_2"] == n_id_2
-    assert parsed["n_id_1"] == n_id_1
-    assert parsed["pci"] == 3 * n_id_1 + n_id_2
+    assert parsed["pos"]["pci"] == pci
+    assert parsed["pos"]["dmrs_corr"] >= 0.95
+    assert parsed["pos"]["dmrs_capture"] >= 0.90
+    # Negative control: DC-skip loses/misaligns half of PBCH-DMRS (capture <= 0.75) or breaks SSS PCI
+    assert parsed["neg"]["dmrs_capture"] < 0.78 or parsed["neg"]["dmrs_corr"] < 0.75 or parsed["neg"]["pci"] != pci
