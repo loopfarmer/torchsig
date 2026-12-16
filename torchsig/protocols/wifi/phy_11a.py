@@ -99,14 +99,15 @@ def convolutional_encode_1_2(bits: np.ndarray) -> np.ndarray:
     """IEEE 802.11 Clause 17.3.5.6 K=7, rate-1/2 encoder (g0=0o133, g1=0o171)."""
     arr = np.asarray(bits, dtype=np.uint8).reshape(-1)
     out = np.empty(arr.size * 2, dtype=np.uint8)
-    sr = 0
+    state = 0
     for idx, bit in enumerate(arr):
-        sr = ((sr << 1) | int(bit & 1)) & 0x7F
-        # 0o133 = 0b1011011, 0o171 = 0b1111001
+        sr = ((int(bit) & 1) << 6) | state
+        # 0o133 = 0b1011011, 0o171 = 0b1111001 (newest input bit at MSB bit 6 per IEEE 802.11 Fig 17-8)
         a = (sr & 0b1011011).bit_count() & 1
         b = (sr & 0b1111001).bit_count() & 1
         out[2 * idx] = a
         out[2 * idx + 1] = b
+        state = sr >> 1
     return out
 
 
@@ -248,11 +249,11 @@ def _build_viterbi_tables() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     out_bits = np.zeros((64, 2, 2), dtype=np.int8)
     for state in range(64):
         for bit in (0, 1):
-            sr = ((state << 1) | bit) & 0x7F
-            # state stores newest bit at LSB in convolutional_encode_1_2 (`sr = (sr << 1) | bit`).
+            sr = ((bit & 1) << 6) | state
+            # Must match convolutional_encode_1_2 (newest input bit enters MSB bit 6)
             a = (sr & 0b1011011).bit_count() & 1
             b = (sr & 0b1111001).bit_count() & 1
-            next_state[state, bit] = sr & 0x3F
+            next_state[state, bit] = sr >> 1
             out_bits[state, bit, 0] = a
             out_bits[state, bit, 1] = b
     return next_state, out_bits, np.zeros(64, dtype=np.int32)

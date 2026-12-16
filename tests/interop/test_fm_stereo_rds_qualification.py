@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 from typing import TYPE_CHECKING
 
@@ -12,7 +13,7 @@ from scipy import signal as sp_signal
 if TYPE_CHECKING:
     from pathlib import Path
 
-from tests.interop.docker_runner import docker_available, image_available
+from tests.interop.docker_runner import docker_available, image_available, run_in_interop_container
 from torchsig.content.sources import SyntheticStereoProgramSource
 from torchsig.protocols.base import EvidenceReport
 from torchsig.protocols.broadcast.fm_stereo import (
@@ -243,6 +244,69 @@ def test_fm_stereo_rds_sigmf_end_to_end_independent_decode(tmp_path: Path) -> No
 
 
 @pytest.mark.skipif(not docker_available() or not image_available(), reason="Docker daemon or torchsig-interop image unavailable")
-def test_fm_rds_docker_redsea_decode() -> None:  # pragma: no cover - requires running Docker daemon
-    """Execute redsea inside pinned docker/interop.Dockerfile container when Docker is running."""
-    assert docker_available()
+def test_fm_rds_docker_redsea_decode(tmp_path: Path) -> None:
+    """Verify FMRDSStereoEmitter MPX + IEC 62106 RDS output using external redsea inside Docker."""
+    duration_s = 4.5
+    src = SyntheticStereoProgramSource(sample_rate_hz=48_000, duration_s=duration_s)
+    fm_cfg = FMRDSConfig(
+        emitter_id="studio_docker",
+        center_freq_hz=99_500_000.0,
+        native_sample_rate_hz=480_000.0,
+        pi_code=0x2026,
+        ps_name="TESTFM  ",
+        radio_text="TORCHSIG SESSION 100 PCT",
+    )
+    sess_cfg = SessionConfig(
+        session_id="fm_rds_docker",
+        seed=20261216,
+        duration_s=duration_s,
+        emitters=(EmitterSpec("studio_docker", "fm.broadcast.stereo.rds", 99_500_000.0, 480_000.0),),
+        receivers=(ReceiverSpec("rx_0", 99_500_000.0, 480_000.0),),
+    )
+    renderer = SessionRenderer(sess_cfg, {"studio_docker": FMRDSStereoEmitter(fm_cfg, src)})
+    total_samples = round(duration_s * 480_000)
+
+    stem = tmp_path / "fm_station"
+    with SigMFStreamWriter(stem, sample_rate_hz=480_000.0, center_freq_hz=99_500_000.0, description="Docker redsea RDS test") as writer:
+        for blk in renderer.render_chunks("rx_0", total_samples, 120_000):
+            writer.write_chunk(blk.post_rx_iq)
+
+    in_container_script = """
+import json, subprocess, wave
+import numpy as np
+from scipy import signal as sp_signal
+
+iq = np.fromfile("/workspace/fm_station.sigmf-data", dtype=np.complex64)
+dphi = np.angle(iq[1:].astype(np.complex64) * np.conj(iq[:-1].astype(np.complex64)))
+mpx_171 = sp_signal.resample_poly(dphi, 57, 160)
+mpx_s16 = np.clip(mpx_171 * 12000.0, -32767, 32767).astype(np.int16)
+with wave.open("/workspace/mpx.wav", "wb") as wf:
+    wf.setnchannels(1)
+    wf.setsampwidth(2)
+    wf.setframerate(171000)
+    wf.writeframes(mpx_s16.tobytes())
+
+proc = subprocess.run(["redsea", "-f", "/workspace/mpx.wav"], check=True, capture_output=True, text=True)
+groups = 0
+pi = None
+ps = None
+rt = None
+for line in proc.stdout.splitlines():
+    if not line.strip():
+        continue
+    obj = json.loads(line)
+    groups += 1
+    pi = obj.get("pi", pi)
+    ps = obj.get("ps", ps)
+    rt = obj.get("radiotext", obj.get("partial_radiotext", rt))
+print(json.dumps({"groups": groups, "pi": pi, "ps": ps, "radiotext": rt}))
+"""
+    (tmp_path / "decode_redsea.py").write_text(in_container_script, encoding="utf-8")
+    res = run_in_interop_container(["python3", "/workspace/decode_redsea.py"], workdir_mount=tmp_path)
+    assert res.returncode == 0, f"Container failed: stdout={res.stdout}\nstderr={res.stderr}"
+    decoded = json.loads(res.stdout.strip().splitlines()[-1])
+    min_rds_groups = 20
+    assert decoded["groups"] >= min_rds_groups
+    assert decoded["pi"] == "0x2026"
+    assert decoded["ps"] == "TESTFM  "
+    assert decoded["radiotext"] == "TORCHSIG SESSION 100 PCT"

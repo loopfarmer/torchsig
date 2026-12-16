@@ -3,20 +3,24 @@
 from __future__ import annotations
 
 import hashlib
+import json
+import struct
 from typing import TYPE_CHECKING
 
 import numpy as np
 import pytest
 
-from tests.interop.docker_runner import docker_available, image_available
+from tests.interop.docker_runner import docker_available, image_available, run_in_interop_container
 from torchsig.content.sources import BytePayloadSource
 from torchsig.geo.channels.analytical import AnalyticalChannelProvider
 from torchsig.geo.channels.base import EndpointPose, SceneManifest
 from torchsig.geo.channels.renderer import ChannelRenderer
 from torchsig.protocols.base import EvidenceReport
+from torchsig.protocols.wifi.emitter import Wifi11aEmitterConfig, Wifi11aSessionEmitter
 from torchsig.protocols.wifi.phy_11a import (
     MCS_TABLE,
     PILOT_POLARITY_SEQ,
+    build_mac_data_frame,
     convolutional_encode_1_2,
     deinterleave_bits,
     demap_subcarrier_hard,
@@ -31,6 +35,8 @@ from torchsig.protocols.wifi.phy_11a import (
     scramble_bits,
     viterbi_decode_hard,
 )
+from torchsig.sessions.engine import SessionRenderer
+from torchsig.sessions.schemas import EmitterSpec, ReceiverSpec, SessionConfig
 from torchsig.signals.builders.wifi import (
     WIFI_CP_LEN,
     WIFI_DATA_SUBCARRIERS,
@@ -293,6 +299,130 @@ def test_wifi_11a_udp_file_transfer_with_loss_retry_duplicate_sha256(tmp_path: P
 
 
 @pytest.mark.skipif(not docker_available() or not image_available(), reason="Docker daemon or torchsig-interop image unavailable")
-def test_wifi_11a_docker_gr_ieee80211_decode() -> None:  # pragma: no cover - requires running Docker daemon
-    """Execute gr-ieee802-11 inside pinned docker/interop.Dockerfile container when Docker is running."""
-    assert docker_available()
+def test_wifi_11a_docker_gr_ieee80211_decode(tmp_path: Path) -> None:
+    """Verify all 8 MCS rates and Beacon + UDP SHA-256 recovery via gr-ieee802-11 and tshark."""
+    rng = np.random.default_rng(7)
+    noise_sigma = 1e-4
+
+    # 1. All 8 Clause 17 MCS rates (6..54 Mbps) written cleanly for external gr-ieee802-11 + tshark verification
+    for rate in MCS_TABLE:
+        mpdu = build_mac_data_frame(
+            b"\x02\x00\x00\x00\x00\x01",
+            b"\x02\x00\x00\x00\x00\x02",
+            b"\x02\x00\x00\x00\x00\xff",
+            round(rate),
+            b"\xaa\xaa\x03\x00\x00\x00\x08\x00" + f"MCS_{rate}".encode() * 4,
+        )
+        iq_one = np.concatenate([np.zeros(4000, dtype=np.complex64), encode_wifi_11a_ppdu(mpdu, rate_mbps=rate), np.zeros(4000, dtype=np.complex64)])
+        iq_one = (iq_one + noise_sigma * (rng.normal(size=iq_one.size) + 1j * rng.normal(size=iq_one.size))).astype(np.complex64)
+        iq_one.tofile(tmp_path / f"mcs_{round(rate)}.cf32")
+
+    # 2. Wifi11aSessionEmitter: Beacon + 3-chunk UDP file transfer through SessionRenderer + SigMFStreamWriter
+    payload_src = BytePayloadSource.from_deterministic_pattern(384, seed=20261216, content_id="docker_wifi_session")
+    trace = schedule_udp_file_transfer(
+        payload_src.data,
+        chunk_size=128,
+        rate_mbps=18.0,
+        drop_chunk_indices=(1,),
+        duplicate_chunk_indices=(0,),
+    )
+    wem = Wifi11aSessionEmitter(
+        Wifi11aEmitterConfig("ap0", band_mode="80211a", include_beacon=True, ssid="TORCHSIG_DOCKER"),
+        trace,
+    )
+    n_tot = wem.total_required_samples(tail_pad=6000)
+    wsess = SessionConfig(
+        "wifi_dk",
+        1,
+        n_tot / 20_000_000.0,
+        (EmitterSpec("ap0", "wifi.80211a.ofdm.udp", 5_180_000_000.0, 20_000_000.0),),
+        (ReceiverSpec("rx0", 5_180_000_000.0, 20_000_000.0),),
+        checkpoint_interval_samples=n_tot,
+    )
+    blk = SessionRenderer(wsess, {"ap0": wem}).render_chunks("rx0", n_tot, n_tot)[0]
+    iq_sess = np.concatenate([np.zeros(4000, dtype=np.complex64), blk.post_rx_iq])
+    iq_sess = (iq_sess + noise_sigma * (rng.normal(size=iq_sess.size) + 1j * rng.normal(size=iq_sess.size))).astype(np.complex64)
+    with SigMFStreamWriter(tmp_path / "wifi_session", sample_rate_hz=20_000_000.0, center_freq_hz=5_180_000_000.0) as writer:
+        writer.write_chunk(iq_sess)
+
+    gr_script = """
+import json, subprocess, foo, ieee802_11
+from gnuradio import blocks, fft, gr
+from gnuradio.fft import window
+
+def decode_file_to_pcap(in_path: str, out_pcap: str) -> None:
+    class Rx(gr.top_block):
+        def __init__(self) -> None:
+            super().__init__("wifi_rx_docker")
+            self.src = blocks.file_source(gr.sizeof_gr_complex, in_path, False)
+            self.d16 = blocks.delay(gr.sizeof_gr_complex, 16)
+            self.conj = blocks.conjugate_cc()
+            self.mul = blocks.multiply_vcc(1)
+            self.ma0 = blocks.moving_average_cc(48, 1.0, 4000, 1)
+            self.c2m = blocks.complex_to_mag(1)
+            self.msq = blocks.complex_to_mag_squared(1)
+            self.ma1 = blocks.moving_average_ff(64, 1.0, 4000, 1)
+            self.div = blocks.divide_ff(1)
+            self.ss = ieee802_11.sync_short(0.75, 4, False, False)
+            self.d320 = blocks.delay(gr.sizeof_gr_complex, 320)
+            self.sl = ieee802_11.sync_long(320, False, False)
+            self.s2v = blocks.stream_to_vector(gr.sizeof_gr_complex, 64)
+            self.fft = fft.fft_vcc(64, True, window.rectangular(64), True, 1)
+            self.eq = ieee802_11.frame_equalizer(ieee802_11.LS, 5.18e9, 20e6, False, False)
+            self.dec = ieee802_11.decode_mac(False, False)
+            self.pcap = foo.wireshark_connector(127, False)
+            self.sink = blocks.file_sink(gr.sizeof_char, out_pcap, False)
+            self.connect(self.src, self.d16, (self.ss, 0))
+            self.connect(self.d16, self.conj, (self.mul, 1))
+            self.connect(self.src, (self.mul, 0))
+            self.connect(self.mul, self.ma0, (self.ss, 1))
+            self.connect(self.ma0, self.c2m, (self.div, 0))
+            self.connect(self.src, self.msq, self.ma1, (self.div, 1))
+            self.connect(self.div, (self.ss, 2))
+            self.connect(self.ss, self.d320, (self.sl, 1))
+            self.connect(self.ss, (self.sl, 0))
+            self.connect(self.sl, self.s2v, self.fft, self.eq, self.dec)
+            self.msg_connect((self.dec, "out"), (self.pcap, "in"))
+            self.connect(self.pcap, self.sink)
+    Rx().run()
+
+mcs_seqs = []
+for seq in (6, 9, 12, 18, 24, 36, 48, 54):
+    pcap_p = f"/workspace/mcs_{seq}.pcap"
+    decode_file_to_pcap(f"/workspace/mcs_{seq}.cf32", pcap_p)
+    ts_m = subprocess.run(["tshark", "-r", pcap_p, "-T", "fields", "-e", "wlan.seq"], check=True, capture_output=True, text=True)
+    mcs_seqs.extend(int(x) for x in ts_m.stdout.splitlines() if x.strip())
+
+decode_file_to_pcap("/workspace/wifi_session.sigmf-data", "/workspace/wifi_session.pcap")
+
+ts_sess = subprocess.run(
+    ["tshark", "-r", "/workspace/wifi_session.pcap", "-T", "fields", "-e", "wlan.fc.type_subtype", "-e", "wlan.ssid", "-e", "udp.payload"],
+    check=True, capture_output=True, text=True,
+)
+rows = [line.split("\\t") for line in ts_sess.stdout.splitlines() if line.strip()]
+print(json.dumps({"mcs_seqs": mcs_seqs, "session_rows": rows}))
+"""
+    (tmp_path / "decode_wifi.py").write_text(gr_script, encoding="utf-8")
+    res = run_in_interop_container(["python3", "/workspace/decode_wifi.py"], workdir_mount=tmp_path)
+    assert res.returncode == 0, f"Container failed: stdout={res.stdout}\nstderr={res.stderr}"
+    parsed = json.loads(res.stdout.strip().splitlines()[-1])
+
+    assert set(parsed["mcs_seqs"]) == {6, 9, 12, 18, 24, 36, 48, 54}
+
+    ssids = [bytes.fromhex(r[1]).decode("utf-8") for r in parsed["session_rows"] if len(r) > 1 and r[1]]
+    assert "TORCHSIG_DOCKER" in ssids
+    subtypes = [r[0] for r in parsed["session_rows"]]
+    assert "0x001d" in subtypes  # Control ACK frames decoded
+
+    chunks: dict[int, bytes] = {}
+    n_expected = 0
+    for row in parsed["session_rows"]:
+        if len(row) > 2 and row[2]:
+            app_pdu = bytes.fromhex(row[2])
+            hdr_len = 8
+            assert len(app_pdu) > hdr_len
+            _, c_idx, n_expected = struct.unpack(">IHH", app_pdu[:hdr_len])
+            chunks[c_idx] = app_pdu[hdr_len:]
+    assert n_expected == 3
+    recovered = b"".join(chunks[i] for i in range(n_expected))
+    assert hashlib.sha256(recovered).hexdigest() == payload_src.sha256

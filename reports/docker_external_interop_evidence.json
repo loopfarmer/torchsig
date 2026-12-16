@@ -1,0 +1,70 @@
+{
+  "generated_utc": "2026-12-16T03:17:01.264480+00:00",
+  "environment": {
+    "docker_server": "29.8.0 (aarch64)",
+    "image_tag": "torchsig-interop:24.04",
+    "image_id": "sha256:c55bb19e192659cd73c5e583827dcd38875b6a8cda8b201f5d13bdee1dcf5e29",
+    "tool_versions": {
+      "redsea": "redsea 1.4.0-SNAPSHOT by OH2EIQ",
+      "gnuradio": "3.10.9.2",
+      "tshark": "TShark (Wireshark) 4.2.2 (Git v4.2.2 packaged as 4.2.2-1.1build3)."
+    },
+    "pinned_upstream_commits": {
+      "redsea": "b16943e17f6b954c87a70a35307691fc1bf5b735",
+      "gr_foo_maint_3_10": "4c2a471b0453b9dca669b2d9dfcbfba6278741d7",
+      "gr_ieee802_11_maint_3_10": "ad0598e4a874f4b8e1f391a1e0323e80df2b34ff"
+    }
+  },
+  "reports": [
+    {
+      "profile_id": "fm.broadcast.stereo.rds",
+      "highest_verified_layer": "stereo_mpx_rds_text",
+      "decoder_name": "redsea",
+      "decoder_version": "b16943e17f6b",
+      "supplied_knowledge": [
+        "sample_rate_hz",
+        "fm_deviation_hz"
+      ],
+      "passed": true,
+      "metrics": {
+        "groups": 49,
+        "pi": "0x2026",
+        "ps": "TESTFM  ",
+        "radiotext": "TORCHSIG SESSION 100 PCT"
+      },
+      "failure_reason": null
+    },
+    {
+      "profile_id": "wifi.80211a.ofdm.udp",
+      "highest_verified_layer": "application_file_sha256",
+      "decoder_name": "gr-ieee802-11 + gr-foo + tshark",
+      "decoder_version": "ad0598e4a874",
+      "supplied_knowledge": [
+        "sample_rate_hz",
+        "center_freq_hz"
+      ],
+      "passed": true,
+      "metrics": {
+        "mcs_rates_decoded": [
+          6,
+          9,
+          12,
+          18,
+          24,
+          36,
+          48,
+          54
+        ],
+        "decoded_pcap_frames": 8,
+        "beacon_ssids": [
+          "TORCHSIG_DOCKER"
+        ],
+        "ack_frames": 3,
+        "expected_sha256": "d90abc4a24f5e8ec479a329af29f8b96dc5336ea289a5b0363c17fe23c0f7599",
+        "recovered_sha256": "d90abc4a24f5e8ec479a329af29f8b96dc5336ea289a5b0363c17fe23c0f7599",
+        "sha256_exact_match": true
+      },
+      "failure_reason": null
+    }
+  ]
+}

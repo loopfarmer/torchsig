@@ -7,47 +7,70 @@ ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     cmake \
+    ffmpeg \
     g++ \
     git \
     gnuradio \
     gnuradio-dev \
     gr-rds \
     libboost-all-dev \
+    libfmt-dev \
+    libgmp-dev \
+    libitpp-dev \
     libliquid-dev \
     libsndfile1-dev \
+    libspdlog-dev \
     libvolk-dev \
+    meson \
     ninja-build \
+    nlohmann-json3-dev \
     pkg-config \
+    pybind11-dev \
     python3 \
     python3-numpy \
+    python3-pygccxml \
     python3-scipy \
+    python3-yaml \
     sox \
-    ffmpeg \
     tshark \
     && rm -rf /var/lib/apt/lists/*
 
-# Build pinned redsea (RDS decoder) from source
-RUN git clone --depth 1 https://github.com/windytan/redsea.git /opt/redsea && \
+# Build pinned redsea (RDS decoder) from source via Meson
+RUN git clone https://github.com/windytan/redsea.git /opt/redsea && \
     cd /opt/redsea && \
-    cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release && \
-    cmake --build build && \
-    cmake --install build && \
+    git checkout b16943e17f6b954c87a70a35307691fc1bf5b735 && \
+    meson setup build --buildtype=release -Dbuild_tests=false && \
+    ninja -C build && \
+    ninja -C build install && \
+    ldconfig && \
     rm -rf /opt/redsea
 
-# Build pinned gr-foo & gr-ieee802-11 (IEEE 802.11a/g/p GNU Radio OOT decoder)
-RUN git clone --depth 1 https://github.com/bastibl/gr-foo.git /opt/gr-foo && \
-    cmake -S /opt/gr-foo -B /opt/gr-foo/build -G Ninja -DCMAKE_BUILD_TYPE=Release && \
+# Build pinned gr-foo & gr-ieee802-11 (maint-3.10 GNU Radio OOT decoders)
+RUN git clone --branch maint-3.10 https://github.com/bastibl/gr-foo.git /opt/gr-foo && \
+    cd /opt/gr-foo && \
+    git checkout 4c2a471b0453b9dca669b2d9dfcbfba6278741d7 && \
+    cmake -S /opt/gr-foo -B /opt/gr-foo/build -G Ninja \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_INSTALL_PREFIX=/usr/local \
+        -DENABLE_DOXYGEN=OFF && \
     cmake --build /opt/gr-foo/build && \
     cmake --install /opt/gr-foo/build && \
     ldconfig && \
     rm -rf /opt/gr-foo
 
-RUN git clone --depth 1 https://github.com/bastibl/gr-ieee802-11.git /opt/gr-ieee802-11 && \
-    cmake -S /opt/gr-ieee802-11 -B /opt/gr-ieee802-11/build -G Ninja -DCMAKE_BUILD_TYPE=Release && \
+RUN git clone --branch maint-3.10 https://github.com/bastibl/gr-ieee802-11.git /opt/gr-ieee802-11 && \
+    cd /opt/gr-ieee802-11 && \
+    git checkout ad0598e4a874f4b8e1f391a1e0323e80df2b34ff && \
+    cmake -S /opt/gr-ieee802-11 -B /opt/gr-ieee802-11/build -G Ninja \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_INSTALL_PREFIX=/usr/local \
+        -DENABLE_DOXYGEN=OFF && \
     cmake --build /opt/gr-ieee802-11/build && \
     cmake --install /opt/gr-ieee802-11/build && \
     ldconfig && \
     rm -rf /opt/gr-ieee802-11
+
+ENV PYTHONPATH="/usr/local/lib/python3/dist-packages:/usr/local/lib/python3.12/dist-packages:/usr/local/lib/python3.12/site-packages"
 
 WORKDIR /workspace
 CMD ["python3", "--version"]
