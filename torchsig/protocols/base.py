@@ -116,3 +116,24 @@ DEFAULT_PROTOCOL_REGISTRY.register(
         notes="IEEE 802.11a Clause 17 full coded OFDM PHY + IEEE 802.11 MAC + LLC/IPv4/UDP + ARQ retry.",
     )
 )
+DEFAULT_PROTOCOL_REGISTRY.register(
+    ProtocolProfile(
+        profile_id="wifi.80211g.ofdm.udp",
+        family="80211a",
+        native_sample_rate_hz=20_000_000.0,
+        highest_verified_layer="application_file_sha256",
+        evidence_level="independently_decoded",
+        notes="IEEE 802.11g 2.4 GHz ERP-OFDM PHY + MAC beacons + LLC/IPv4/UDP + ARQ retry.",
+    )
+)
+for _am_mode in ("dsb", "dsb-sc", "usb", "lsb"):
+    DEFAULT_PROTOCOL_REGISTRY.register(
+        ProtocolProfile(
+            profile_id=f"am.broadcast.{_am_mode}",
+            family=f"am-{_am_mode}",
+            native_sample_rate_hz=48_000.0,
+            highest_verified_layer="envelope_and_sideband_demod",
+            evidence_level="independently_decoded",
+            notes=f"Continuous stateful AM ({_am_mode.upper()}) with matched causal Hilbert/delay filtering.",
+        )
+    )

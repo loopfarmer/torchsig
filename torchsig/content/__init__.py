@@ -17,6 +17,7 @@ if TYPE_CHECKING:
     from .corpus_manifest import EvidenceLevel as EvidenceLevel
     from .sources import BytePayloadSource as BytePayloadSource
     from .sources import ContentEpisode as ContentEpisode
+    from .sources import FormantSpeechProgramSource as FormantSpeechProgramSource
     from .sources import PlaylistAudioSource as PlaylistAudioSource
     from .sources import PlaylistSegment as PlaylistSegment
     from .sources import StreamingAudioSource as StreamingAudioSource
@@ -38,6 +39,7 @@ _EXPORTS = {
     "EvidenceLevel": ("torchsig.content.corpus_manifest", "EvidenceLevel"),
     "BytePayloadSource": ("torchsig.content.sources", "BytePayloadSource"),
     "ContentEpisode": ("torchsig.content.sources", "ContentEpisode"),
+    "FormantSpeechProgramSource": ("torchsig.content.sources", "FormantSpeechProgramSource"),
     "PlaylistAudioSource": ("torchsig.content.sources", "PlaylistAudioSource"),
     "PlaylistSegment": ("torchsig.content.sources", "PlaylistSegment"),
     "StreamingAudioSource": ("torchsig.content.sources", "StreamingAudioSource"),

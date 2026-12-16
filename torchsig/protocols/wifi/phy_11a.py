@@ -431,6 +431,14 @@ def parse_mac_frame(frame_bytes: bytes) -> dict[str, object] | None:
     retry = bool((fc >> 11) & 1)
     if ftype == 1 and fsub == 0xD and len(body) == 10:  # noqa: PLR2004
         return {"kind": "ack", "ra": body[4:10], "retry": retry, "fcs_ok": True}
+    if ftype == 0 and fsub == 8 and len(body) >= 38:  # noqa: PLR2004
+        seq_ctrl = struct.unpack("<H", body[22:24])[0]
+        # Fixed beacon fields: 24..36, then IEs starting with SSID (tag=0)
+        ssid = ""
+        if body[36] == 0:
+            slen = body[37]
+            ssid = body[38 : 38 + slen].decode("utf-8", errors="replace")
+        return {"kind": "beacon", "bssid": body[16:22], "seq_num": seq_ctrl >> 4, "ssid": ssid, "fcs_ok": True}
     if ftype == 2 and len(body) >= 24:  # noqa: PLR2004
         seq_ctrl = struct.unpack("<H", body[22:24])[0]
         return {

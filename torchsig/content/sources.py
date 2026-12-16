@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
@@ -18,6 +19,7 @@ __all__ = [
     "BytePayloadSource",
     "ContentEpisode",
     "EpisodeTurn",
+    "FormantSpeechProgramSource",
     "PlaylistAudioSource",
     "PlaylistSegment",
     "StreamingAudioSource",
@@ -241,6 +243,113 @@ class SyntheticStereoProgramSource(AudioSourceProtocol):
         if self.channels == 1:
             return (0.5 * (left + right)).astype(np.float32)[:, None]
         return np.column_stack([left, right]).astype(np.float32)
+
+
+class FormantSpeechProgramSource(AudioSourceProtocol):
+    """Deterministic sample-indexed synthetic speech source with realistic formants, pitch, and pauses.
+
+    Generates natural 300-2800 Hz vocal-tract resonances (voiced harmonic formants F1/F2/F3
+    interleaved with unvoiced fricative bursts and real silent pauses) keyed strictly by
+    absolute sample index so random seeks match sequential rendering.
+    """
+
+    def __init__(
+        self,
+        *,
+        sample_rate_hz: int = 48_000,
+        duration_s: float = 5.0,
+        speaker_seed: int = 2026,
+        f0_hz: float = 135.0,
+        channels: int = 1,
+        syllable_s: float = 0.18,
+        pause_probability: float = 0.28,
+        amplitude: float = 0.75,
+    ) -> None:
+        if sample_rate_hz <= 0 or duration_s <= 0.0:
+            raise ValueError("sample_rate_hz and duration_s must be positive")
+        if channels not in (1, 2):
+            raise ValueError("channels must be 1 or 2")
+        self.sample_rate_hz = int(sample_rate_hz)
+        self.channels = int(channels)
+        self.total_frames = round(duration_s * self.sample_rate_hz)
+        self.speaker_seed = int(speaker_seed)
+        self.f0_hz = float(f0_hz)
+        self.syllable_s = float(syllable_s)
+        self.pause_probability = float(pause_probability)
+        self.amplitude = float(amplitude)
+
+    def read_frames(self, start_frame: int, num_frames: int) -> np.ndarray:
+        """Synthesize sample-indexed speech PCM for ``[start_frame, start_frame + num_frames)``."""
+        if start_frame < 0 or num_frames <= 0:
+            raise ValueError("start_frame must be >= 0 and num_frames > 0")
+
+        syl_samples = max(64, round(self.syllable_s * self.sample_rate_hz))
+        out = np.zeros(num_frames, dtype=np.float64)
+        nyq = 0.45 * float(self.sample_rate_hz)
+
+        pos = 0
+        while pos < num_frames:
+            abs_idx = start_frame + pos
+            if abs_idx >= self.total_frames:
+                break
+            syl_id = abs_idx // syl_samples
+            syl_off = abs_idx % syl_samples
+            take = min(num_frames - pos, syl_samples - syl_off, self.total_frames - abs_idx)
+
+            rng_syl = np.random.default_rng((self.speaker_seed * 1_000_003 + syl_id * 97_999) & 0xFFFFFFFF)
+            u_kind = float(rng_syl.random())
+            u_env = np.linspace(syl_off, syl_off + take, take, endpoint=False, dtype=np.float64) / float(syl_samples)
+            t_local = np.arange(abs_idx, abs_idx + take, dtype=np.float64) / float(self.sample_rate_hz)
+
+            if u_kind < self.pause_probability:
+                seg = np.zeros(take, dtype=np.float64)
+            else:
+                # Smooth asymmetric syllable envelope -> high natural PAPR
+                env = np.sin(np.pi * np.clip(u_env, 0.0, 1.0)) ** 1.4
+                gain = float(rng_syl.uniform(0.45, 1.0)) * self.amplitude
+                is_voiced = u_kind >= (self.pause_probability + 0.18 * (1.0 - self.pause_probability))
+                if is_voiced:
+                    f0 = self.f0_hz * float(rng_syl.uniform(0.88, 1.15))
+                    f1 = min(nyq * 0.9, float(rng_syl.uniform(350.0, 750.0)))
+                    f2 = min(nyq * 0.9, float(rng_syl.uniform(950.0, 2150.0)))
+                    f3 = min(nyq * 0.9, float(rng_syl.uniform(2250.0, 2750.0)))
+                    wave = np.zeros(take, dtype=np.float64)
+                    w_sq = 0.0
+                    # Sum harmonics weighted by 3-formant vocal tract envelope
+                    n_harm = max(3, int(min(nyq, 2800.0) // max(50.0, f0)))
+                    for h_k in range(1, n_harm + 1):
+                        fk = h_k * f0
+                        tilt = 1.0 / (float(h_k) ** 0.75)
+                        w_f1 = 1.0 / (1.0 + ((fk - f1) / 110.0) ** 2)
+                        w_f2 = 0.75 / (1.0 + ((fk - f2) / 160.0) ** 2)
+                        w_f3 = 0.40 / (1.0 + ((fk - f3) / 220.0) ** 2)
+                        w = tilt * (0.25 + w_f1 + w_f2 + w_f3)
+                        phi0 = float(rng_syl.uniform(0.0, 2.0 * np.pi))
+                        wave += w * np.sin(2.0 * np.pi * fk * t_local + phi0)
+                        w_sq += 0.5 * w * w
+                    rms = math.sqrt(w_sq)
+                    if rms > 0.0:
+                        wave *= gain / (2.4 * rms)
+                    seg = env * wave
+                else:
+                    # Unvoiced fricative band [1600, min(nyq, 2750)] Hz
+                    wave = np.zeros(take, dtype=np.float64)
+                    f_lo = min(1600.0, nyq * 0.6)
+                    f_hi = min(2750.0, nyq * 0.95)
+                    for fc in np.linspace(f_lo, max(f_lo + 100.0, f_hi), 10):
+                        phi0 = float(rng_syl.uniform(0.0, 2.0 * np.pi))
+                        wave += np.sin(2.0 * np.pi * fc * t_local + phi0)
+                    rms = math.sqrt(5.0)
+                    wave *= (0.35 * gain) / (2.0 * rms)
+                    seg = env * wave
+
+            out[pos : pos + take] = seg
+            pos += take
+
+        out_f32 = np.clip(out, -1.0, 1.0).astype(np.float32)
+        if self.channels == 1:
+            return out_f32[:, None]
+        return np.column_stack([out_f32, out_f32]).astype(np.float32)
 
 
 class BytePayloadSource:
