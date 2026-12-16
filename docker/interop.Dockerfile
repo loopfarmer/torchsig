@@ -1,6 +1,6 @@
 # Pinned multi-protocol independent decoder environment for TorchSig interop verification.
 # Used for FM/RDS, 802.11a/g, LoRa, Iridium, ADS-B, AIS, 433 MHz OOK, 5G NR, and GPS verification.
-FROM ubuntu:24.04@sha256:b70dd3c4c01054b2d52f59986b17a9b070612a0a8eee1bc8a8dde885bd120e18
+FROM public.ecr.aws/docker/library/ubuntu:24.04@sha256:b70dd3c4c01054b2d52f59986b17a9b070612a0a8eee1bc8a8dde885bd120e18
 
 ENV DEBIAN_FRONTEND=noninteractive
 
