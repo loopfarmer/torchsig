@@ -15,6 +15,7 @@ if TYPE_CHECKING:
     from . import iot as iot
     from . import maritime as maritime
     from . import satellite as satellite
+    from . import spectrum_suite as spectrum_suite
     from . import wifi as wifi
     from .base import EvidenceReport as EvidenceReport
     from .base import FrameEvent as FrameEvent
@@ -31,6 +32,7 @@ _EXPORTS = {
     "iot": ("torchsig.protocols.iot", None),
     "maritime": ("torchsig.protocols.maritime", None),
     "satellite": ("torchsig.protocols.satellite", None),
+    "spectrum_suite": ("torchsig.protocols.spectrum_suite", None),
     "wifi": ("torchsig.protocols.wifi", None),
     "EvidenceReport": ("torchsig.protocols.base", "EvidenceReport"),
     "FrameEvent": ("torchsig.protocols.base", "FrameEvent"),

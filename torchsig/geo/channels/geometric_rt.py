@@ -25,6 +25,11 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
+from torchsig.geo.channels.atmosphere import (
+    TroposphereConfig,
+    rayleigh_roughness_factor,
+    total_atmospheric_loss_db,
+)
 from torchsig.geo.channels.base import C_LIGHT_MPS, EndpointPose, PathTable, SceneManifest
 from torchsig.sessions.ledger import EffectKind, EffectLedger
 
@@ -640,6 +645,11 @@ class GeometricRTChannelProvider:
         earth_curvature_k: float | None = None,
         shadow_fading_std_db: float = 0.0,
         shadow_corr_dist_m: float = 25.0,
+        atmosphere: TroposphereConfig | None = None,
+        surface_roughness_m: float = 0.0,
+        enable_lambertian_diffuse: bool = False,
+        diffuse_scattering_coeff: float = 0.12,
+        max_diffuse_taps: int = 8,
     ) -> None:
         self.max_depth = max(0, int(max_depth))
         self.include_los = bool(include_los)
@@ -654,6 +664,11 @@ class GeometricRTChannelProvider:
         self.earth_curvature_k = None if earth_curvature_k is None else float(earth_curvature_k)
         self.shadow_fading_std_db = max(0.0, float(shadow_fading_std_db))
         self.shadow_corr_dist_m = max(1.0, float(shadow_corr_dist_m))
+        self.atmosphere = atmosphere
+        self.surface_roughness_m = max(0.0, float(surface_roughness_m))
+        self.enable_lambertian_diffuse = bool(enable_lambertian_diffuse)
+        self.diffuse_scattering_coeff = max(0.0, min(1.0, float(diffuse_scattering_coeff)))
+        self.max_diffuse_taps = max(0, int(max_diffuse_taps))
         self._mesh_cache: dict[str, _TriangleMeshCache] = {}
 
     def register_effects(self, ledger: EffectLedger) -> None:
@@ -736,7 +751,13 @@ class GeometricRTChannelProvider:
             pids: tuple[int, ...],
         ) -> None:
             g_ant = _antenna_amplitude_gain(tx_pattern, k_tx) * _antenna_amplitude_gain(rx_pattern, k_rx)
-            raw_paths.append((tau_v, coef_v * g_ant, kind_v, hp_v, k_tx, k_rx, pids))
+            g_atmo = 1.0
+            if self.atmosphere is not None:
+                path_len_m = float(tau_v) * C_LIGHT_MPS
+                atmo_db = total_atmospheric_loss_db(path_len_m, carrier_hz, self.atmosphere)
+                if atmo_db > 0.0:
+                    g_atmo = 10.0 ** (-atmo_db / 20.0)
+            raw_paths.append((tau_v, coef_v * g_ant * g_atmo, kind_v, hp_v, k_tx, k_rx, pids))
 
         # Optional 4/3-Earth bulge check over multi-km baselines (k_e * R_earth)
         re_m = (self.earth_curvature_k * 6_371_000.0) if (self.earth_curvature_k is not None and self.earth_curvature_k > 0.0) else None
@@ -868,8 +889,16 @@ class GeometricRTChannelProvider:
                     carrier_hz,
                     polarization=pol,
                 )
-                amp_r = (lam / (4.0 * math.pi * max(1e-6, d_ref))) * r_coeff
+                rho_s = rayleigh_roughness_factor(cos_th, self.surface_roughness_m, carrier_hz) if self.surface_roughness_m > 0.0 else 1.0
+                amp_r = (lam / (4.0 * math.pi * max(1e-6, d_ref))) * r_coeff * rho_s
                 _push(tau_r, amp_r * cmath.exp(-1j * two_pi_fc * tau_r), INTERACTION_SPECULAR_1, p_hit, k_tx_r, k_rx_r, (g_i,))
+                # Optional deterministic Lambertian diffuse scatter component around rough specular facet
+                if self.enable_lambertian_diffuse and self.diffuse_scattering_coeff > 0.0 and self.max_diffuse_taps > 0:
+                    d_diff_off = max(0.35, min(4.0, 0.08 * math.sqrt(float(mesh.grp_area[g_i]))))
+                    tau_df = tau_r + d_diff_off / C_LIGHT_MPS
+                    s_amp = self.diffuse_scattering_coeff * math.sqrt(max(0.0, 1.0 - rho_s * rho_s) + 0.08) * max(0.15, cos_th)
+                    amp_df = (lam / (4.0 * math.pi * max(1e-6, d_ref + d_diff_off))) * r_coeff * s_amp
+                    _push(tau_df, amp_df * cmath.exp(-1j * two_pi_fc * tau_df), INTERACTION_DIFFUSE, p_hit, k_tx_r, k_rx_r, (g_i,))
 
         # 3. Optional 2nd-order finite-facet specular reflections (with fast same-side pre-culling)
         if self.include_specular and self.max_depth >= 2 and n_grp >= 2:

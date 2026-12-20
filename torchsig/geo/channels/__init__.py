@@ -8,6 +8,7 @@ from torchsig._lazy import lazy_dir, lazy_getattr
 
 if TYPE_CHECKING:
     from . import analytical as analytical
+    from . import atmosphere as atmosphere
     from . import base as base
     from . import geometric_rt as geometric_rt
     from . import materials as materials
@@ -17,6 +18,7 @@ if TYPE_CHECKING:
     from . import sionna_rt as sionna_rt
     from .analytical import AnalyticalChannelProvider as AnalyticalChannelProvider
     from .analytical import PlanarReflector as PlanarReflector
+    from .atmosphere import TroposphereConfig as TroposphereConfig
     from .base import ChannelProvider as ChannelProvider
     from .base import EndpointPose as EndpointPose
     from .base import PathTable as PathTable
@@ -45,12 +47,15 @@ if TYPE_CHECKING:
     from .scenes import MultiSiteLayout as MultiSiteLayout
     from .scenes import build_asymmetric_jammed_tdoa_scene as build_asymmetric_jammed_tdoa_scene
     from .scenes import build_canyon_compound_tdoa_scene as build_canyon_compound_tdoa_scene
+    from .scenes import build_cluttered_indoor_scene as build_cluttered_indoor_scene
+    from .scenes import build_cluttered_urban_scene as build_cluttered_urban_scene
     from .scenes import build_indoor_hallway_scene as build_indoor_hallway_scene
     from .scenes import build_indoor_scene as build_indoor_scene
     from .scenes import build_moving_trajectory_poses as build_moving_trajectory_poses
     from .scenes import build_ridge_scene as build_ridge_scene
     from .scenes import build_street_scene as build_street_scene
     from .scenes import build_synthetic_building_scene as build_synthetic_building_scene
+    from .scenes import build_synthetic_pcl_c2_scene as build_synthetic_pcl_c2_scene
     from .scenes import build_synthetic_rural_scene as build_synthetic_rural_scene
     from .scenes import build_synthetic_urban_scene as build_synthetic_urban_scene
     from .scenes import build_terrain_valley_tdoa_scene as build_terrain_valley_tdoa_scene
@@ -62,6 +67,7 @@ if TYPE_CHECKING:
 
 _EXPORTS = {
     "analytical": ("torchsig.geo.channels.analytical", None),
+    "atmosphere": ("torchsig.geo.channels.atmosphere", None),
     "base": ("torchsig.geo.channels.base", None),
     "geometric_rt": ("torchsig.geo.channels.geometric_rt", None),
     "materials": ("torchsig.geo.channels.materials", None),
@@ -71,6 +77,7 @@ _EXPORTS = {
     "sionna_rt": ("torchsig.geo.channels.sionna_rt", None),
     "AnalyticalChannelProvider": ("torchsig.geo.channels.analytical", "AnalyticalChannelProvider"),
     "PlanarReflector": ("torchsig.geo.channels.analytical", "PlanarReflector"),
+    "TroposphereConfig": ("torchsig.geo.channels.atmosphere", "TroposphereConfig"),
     "ChannelProvider": ("torchsig.geo.channels.base", "ChannelProvider"),
     "EndpointPose": ("torchsig.geo.channels.base", "EndpointPose"),
     "PathTable": ("torchsig.geo.channels.base", "PathTable"),
@@ -99,12 +106,15 @@ _EXPORTS = {
     "MultiSiteLayout": ("torchsig.geo.channels.scenes", "MultiSiteLayout"),
     "build_asymmetric_jammed_tdoa_scene": ("torchsig.geo.channels.scenes", "build_asymmetric_jammed_tdoa_scene"),
     "build_canyon_compound_tdoa_scene": ("torchsig.geo.channels.scenes", "build_canyon_compound_tdoa_scene"),
+    "build_cluttered_indoor_scene": ("torchsig.geo.channels.scenes", "build_cluttered_indoor_scene"),
+    "build_cluttered_urban_scene": ("torchsig.geo.channels.scenes", "build_cluttered_urban_scene"),
     "build_indoor_hallway_scene": ("torchsig.geo.channels.scenes", "build_indoor_hallway_scene"),
     "build_indoor_scene": ("torchsig.geo.channels.scenes", "build_indoor_scene"),
     "build_moving_trajectory_poses": ("torchsig.geo.channels.scenes", "build_moving_trajectory_poses"),
     "build_ridge_scene": ("torchsig.geo.channels.scenes", "build_ridge_scene"),
     "build_street_scene": ("torchsig.geo.channels.scenes", "build_street_scene"),
     "build_synthetic_building_scene": ("torchsig.geo.channels.scenes", "build_synthetic_building_scene"),
+    "build_synthetic_pcl_c2_scene": ("torchsig.geo.channels.scenes", "build_synthetic_pcl_c2_scene"),
     "build_synthetic_rural_scene": ("torchsig.geo.channels.scenes", "build_synthetic_rural_scene"),
     "build_synthetic_urban_scene": ("torchsig.geo.channels.scenes", "build_synthetic_urban_scene"),
     "build_terrain_valley_tdoa_scene": ("torchsig.geo.channels.scenes", "build_terrain_valley_tdoa_scene"),

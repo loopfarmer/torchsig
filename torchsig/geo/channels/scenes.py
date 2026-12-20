@@ -1609,3 +1609,305 @@ def compute_virtual_anchors(
                     "est_refl_db": round(v1["est_refl_db"] + _est_refl_db(r["eps_r"], r["sigma"]), 2),
                 })
     return vas
+
+
+def build_cluttered_indoor_scene(
+    carrier_hz: float = 2.4e9,
+    *,
+    building_style: str = "concrete",
+    length_m: float = 36.0,
+    width_m: float = 20.0,
+    ceiling_m: float = 4.5,
+    include_furniture_clutter: bool = True,
+    include_diffuse_scatterers: bool = True,
+    seed: int = 17,
+    origin_lla: tuple[float, float, float] = SYNTHETIC_ORIGIN_LLA,
+) -> MultiSiteLayout:
+    """Build a 100% synthetic cluttered multi-room indoor office/warehouse scene."""
+    style = get_building_style(building_style)
+    wall_mat = get_itu_material(style.exterior_wall_material, carrier_hz)
+    floor_mat = get_itu_material("concrete", carrier_hz)
+    ceil_mat = get_itu_material(style.roof_material, carrier_hz)
+    part_mat = get_itu_material("plasterboard", carrier_hz)
+    metal_mat = get_itu_material("metal", carrier_hz)
+    glass_mat = get_itu_material("irr_glass" if building_style == "leed_low_e" else "glass", carrier_hz)
+
+    l_m, w_m, h_m = float(length_m), float(width_m), float(ceiling_m)
+    hw = 0.5 * w_m
+    planes: list[dict[str, Any]] = [
+        _quad_mesh("floor_slab", (0, -hw, 0), (l_m, -hw, 0), (l_m, hw, 0), (0, hw, 0), floor_mat),
+        _quad_mesh("ceiling_slab", (0, -hw, h_m), (0, hw, h_m), (l_m, hw, h_m), (l_m, -hw, h_m), ceil_mat),
+        _quad_mesh("wall_south", (0, -hw, 0), (0, -hw, h_m), (l_m, -hw, h_m), (l_m, -hw, 0), wall_mat),
+        _quad_mesh("wall_north", (0, hw, 0), (l_m, hw, 0), (l_m, hw, h_m), (0, hw, h_m), wall_mat),
+        _quad_mesh("wall_west", (0, -hw, 0), (0, hw, 0), (0, hw, h_m), (0, -hw, h_m), wall_mat),
+        _quad_mesh("wall_east", (l_m, -hw, 0), (l_m, -hw, h_m), (l_m, hw, h_m), (l_m, hw, 0), wall_mat),
+        # Central metallic elevator / utility core
+        _box_mesh("core_elevator_metal", x0=l_m - 6.0, x1=l_m - 2.0, y0=-2.2, y1=2.2, z0=0.0, z1=h_m, material=metal_mat),
+        # Partial interior glass & drywall office partitions leaving wide doorway corridors
+        _box_mesh("partition_drywall_n", x0=13.5, x1=13.75, y0=3.5, y1=hw - 0.1, z0=0.0, z1=h_m - 0.1, material=part_mat),
+        _box_mesh("partition_glass_s", x0=23.0, x1=23.15, y0=-hw + 0.1, y1=-3.2, z0=0.0, z1=3.2, material=glass_mat),
+    ]
+    if include_furniture_clutter:
+        # 2 structural steel columns + 3 warehouse/office metallic racks (create realistic shadow & bounce clutter)
+        planes.extend([
+            _box_mesh("pillar_metal_0", x0=10.0, x1=10.6, y0=2.8, y1=3.4, z0=0.0, z1=h_m, material=metal_mat),
+            _box_mesh("pillar_metal_1", x0=20.0, x1=20.6, y0=-3.4, y1=-2.8, z0=0.0, z1=h_m, material=metal_mat),
+            _box_mesh("rack_metal_0", x0=15.5, x1=18.5, y0=-hw + 1.2, y1=-hw + 2.4, z0=0.0, z1=2.4, material=metal_mat),
+            _box_mesh("rack_metal_1", x0=18.0, x1=21.2, y0=hw - 2.4, y1=hw - 1.2, z0=0.0, z1=2.4, material=metal_mat),
+            _box_mesh("desk_cluster_0", x0=25.5, x1=28.0, y0=2.0, y1=4.2, z0=0.0, z1=1.2, material=part_mat),
+        ])
+
+    rng = np.random.default_rng(int(seed) & 0xFFFFFFFF)
+    diffuse_list: list[dict[str, Any]] = []
+    if include_diffuse_scatterers:
+        for i in range(12):
+            sx = float(rng.uniform(2.5, l_m - 2.5))
+            sy = float(rng.choice([-hw + 0.4, hw - 0.4]) if i < 8 else rng.uniform(-hw + 2.0, hw - 2.0))
+            sz = float(rng.uniform(1.0, h_m - 0.8))
+            diffuse_list.append({
+                "pos_enu_m": [round(sx, 2), round(sy, 2), round(sz, 2)],
+                "vel_enu_mps": [0.0, 0.0, 0.0],
+                "rcs_m2": round(float(rng.uniform(0.3, 1.8)), 2),
+                "kind": "indoor_wall_clutter",
+            })
+
+    rx_poses = (
+        EndpointPose("rx_indoor_0", (5.5, -1.5, 1.8)),
+        EndpointPose("rx_indoor_1", (5.5, 4.5, 1.8)),
+    )
+    scene = SceneManifest(
+        scene_id=f"synthetic_cluttered_indoor_{building_style}_{round(carrier_hz / 1e6)}mhz",
+        origin_lla=origin_lla,
+        vertical_datum="local_floor",
+        planes=tuple(planes),
+        metadata={
+            "scene_kind": "synthetic_cluttered_indoor",
+            "building_style": building_style,
+            "carrier_hz": float(carrier_hz),
+            "dimensions_m": [l_m, w_m, h_m],
+            "diffuse_scatterers": diffuse_list,
+            "include_furniture_clutter": bool(include_furniture_clutter),
+            "material_revision": MATERIAL_REVISION,
+        },
+    )
+    return MultiSiteLayout(scene=scene, rx_poses=rx_poses, suggested_target_enu_m=(24.5, 0.8, 1.8))
+
+
+def build_cluttered_urban_scene(
+    carrier_hz: float = 2.4e9,
+    *,
+    num_buildings: int = 30,
+    include_foliage: bool = True,
+    include_moving_vehicles: bool = True,
+    include_diffuse_clutter: bool = True,
+    seed: int = 42,
+    origin_lla: tuple[float, float, float] = SYNTHETIC_ORIGIN_LLA,
+) -> MultiSiteLayout:
+    """Build a dense 100% synthetic urban canyon mixing 5 building styles, foliage, and vehicles."""
+    rng = np.random.default_rng(int(seed) & 0xFFFFFFFF)
+    gnd_mat = get_itu_material("concrete", carrier_hz)
+    half = 420.0
+    planes: list[dict[str, Any]] = [
+        _quad_mesh("terrain_urban_ground", (-half, -half, 0.0), (half, -half, 0.0), (half, half, 0.0), (-half, half, 0.0), gnd_mat),
+    ]
+    styles_pool = ("leed_low_e", "concrete", "metal_frame", "brick_masonry", "industrial_steel")
+    bldg_meta: list[dict[str, Any]] = []
+    # Guarantee an open central canyon/plaza around (-55..+55, -55..+55) for target + RX street visibility
+    placed = 0
+    attempts = 0
+    while placed < int(num_buildings) and attempts < int(num_buildings) * 12:
+        attempts += 1
+        cx = float(rng.uniform(-300.0, 300.0))
+        cy = float(rng.uniform(-300.0, 300.0))
+        w = float(rng.uniform(28.0, 62.0))
+        d = float(rng.uniform(28.0, 62.0))
+        if abs(cx) < 55.0 + 0.5 * w and abs(cy) < 55.0 + 0.5 * d:
+            continue
+        overlap = False
+        for bm in bldg_meta:
+            if abs(cx - bm["cx"]) < 0.5 * (w + bm["w"]) + 10.0 and abs(cy - bm["cy"]) < 0.5 * (d + bm["d"]) + 10.0:
+                overlap = True
+                break
+        if overlap:
+            continue
+        st_name = styles_pool[placed % len(styles_pool)]
+        sp = get_building_style(st_name)
+        mat_name = sp.window_material if st_name == "leed_low_e" else sp.exterior_wall_material
+        h_b = float(rng.uniform(18.0, 68.0) if st_name in ("leed_low_e", "concrete", "metal_frame") else rng.uniform(10.0, 28.0))
+        planes.append(
+            _box_mesh(
+                f"urban_bldg_{placed}_{st_name}",
+                x0=cx - 0.5 * w,
+                x1=cx + 0.5 * w,
+                y0=cy - 0.5 * d,
+                y1=cy + 0.5 * d,
+                z0=0.0,
+                z1=h_b,
+                material=get_itu_material(mat_name, carrier_hz),
+            )
+        )
+        bldg_meta.append({"id": placed, "style": st_name, "cx": cx, "cy": cy, "w": w, "d": d, "h": h_b})
+        placed += 1
+
+    # Add optional synthetic foliage tree-row clusters (canopy attenuation/scatter boxes)
+    foliage_zones: list[dict[str, Any]] = []
+    if include_foliage:
+        veg_mat = get_itu_material("vegetation", carrier_hz)
+        for fi, (fx, fy) in enumerate([(-62.0, 12.0), (62.0, -18.0), (14.0, 64.0), (-22.0, -64.0)]):
+            planes.append(_box_mesh(f"foliage_canopy_{fi}", x0=fx - 8.0, x1=fx + 8.0, y0=fy - 8.0, y1=fy + 8.0, z0=2.5, z1=11.0, material=veg_mat))
+            foliage_zones.append({"pos_enu_m": [fx, fy, 6.5], "depth_m": 16.0})
+
+    diffuse_list: list[dict[str, Any]] = []
+    if include_moving_vehicles:
+        for vi in range(6):
+            vx = float(rng.uniform(-90.0, 90.0))
+            vy = float(-42.0 if vi % 2 == 0 else 42.0)
+            diffuse_list.append({
+                "pos_enu_m": [round(vx, 1), round(vy, 1), 1.6],
+                "vel_enu_mps": [round(float(rng.choice([-12.0, 12.0])), 1), 0.0, 0.0],
+                "rcs_m2": round(float(rng.uniform(8.0, 22.0)), 1),
+                "kind": "moving_vehicle",
+            })
+    if include_diffuse_clutter:
+        for di in range(10):
+            dx = float(rng.uniform(-160.0, 160.0))
+            dy = float(rng.uniform(-160.0, 160.0))
+            diffuse_list.append({
+                "pos_enu_m": [round(dx, 1), round(dy, 1), round(float(rng.uniform(3.0, 24.0)), 1)],
+                "vel_enu_mps": [0.0, 0.0, 0.0],
+                "rcs_m2": round(float(rng.uniform(2.0, 12.0)), 1),
+                "kind": "urban_facade_clutter",
+            })
+
+    # 6 perimeter / rooftop-elevation synthetic RX masts around the urban canyon
+    ring_r = 260.0
+    rx_poses = tuple(
+        EndpointPose(
+            entity_id=f"urb_rx_{i}",
+            position_enu_m=(
+                round(ring_r * math.cos(2.0 * math.pi * i / 6.0), 1),
+                round(ring_r * math.sin(2.0 * math.pi * i / 6.0), 1),
+                round(22.0 + 6.0 * (i % 3), 1),
+            ),
+        )
+        for i in range(6)
+    )
+    scene = SceneManifest(
+        scene_id=f"synthetic_cluttered_urban_{round(carrier_hz / 1e6)}mhz",
+        origin_lla=origin_lla,
+        vertical_datum="local_ground",
+        planes=tuple(planes),
+        metadata={
+            "scene_kind": "synthetic_cluttered_urban",
+            "carrier_hz": float(carrier_hz),
+            "n_buildings": len(bldg_meta),
+            "buildings": bldg_meta,
+            "foliage_zones": foliage_zones,
+            "diffuse_scatterers": diffuse_list,
+            "material_revision": MATERIAL_REVISION,
+        },
+    )
+    return MultiSiteLayout(scene=scene, rx_poses=rx_poses, suggested_target_enu_m=(12.0, -8.0, 6.0))
+
+
+def build_synthetic_pcl_c2_scene(
+    carrier_hz: float = 539.0e6,
+    *,
+    terrain_type: str = "ridge_valley",
+    span_m: float = 16_000.0,
+    n_illuminators: int = 3,
+    n_c2_masts: int = 5,
+    seed: int = 77,
+    origin_lla: tuple[float, float, float] = SYNTHETIC_ORIGIN_LLA,
+) -> MultiSiteLayout:
+    """Build a 100% synthetic outdoor PCL + C2 + PTZ fusion scene over curved-Earth terrain.
+
+    Contains:
+      - `16 x 16 km` synthetic DEM (`ridge_valley` / `rolling_hills` / `open_basin`)
+      - Central 12-ch UHF PCL receiver + co-located EO/SWIR PTZ gimbal
+      - `n_illuminators` (default 3) azimuthally separated ATSC 3.0 broadcast towers (`8-14 km`)
+      - `n_c2_masts` (default 5) distributed C2 TDOA/FDOA/AOA masts (`2.2-5.5 km` baseline)
+      - Foliage clutter zones & zero real-world site names or coordinates.
+    """
+    half = 0.5 * float(span_m)
+    xs_m = np.linspace(-half, half, 33)
+    ys_m = np.linspace(-half, half, 33)
+    t_type = str(terrain_type).lower().strip()
+    if t_type == "ridge_valley":
+        xx, yy = np.meshgrid(xs_m, ys_m, indexing="xy")
+        # Gentle valley floor around origin + north-west ridge crest (~280 m) creating real P.526 diffraction!
+        ridge = 280.0 * np.exp(-0.5 * (((xx + 3400.0) / 1400.0) ** 2 + ((yy - 1800.0) / 3800.0) ** 2))
+        hills = 75.0 * np.sin(xx / 2900.0) * np.cos(yy / 3100.0)
+        z_m = np.maximum(0.0, 25.0 + ridge + 0.5 * hills)
+    else:
+        z_m = _synthetic_terrain_heightfield(t_type if t_type in _RURAL_TERRAINS else "rolling_hills", xs_m, ys_m, span_m=span_m, seed=seed)
+
+    gnd_mat = get_itu_material("medium_dry_ground", carrier_hz)
+    planes: list[dict[str, Any]] = [_triangulate_dem_plane(f"terrain_pcl_{t_type}", xs_m, ys_m, z_m, gnd_mat)]
+
+    # Central PCL 12-ch UCA + PTZ optical turret
+    pcl_z0 = _bilinear_sample_grid(xs_m, ys_m, z_m, 0.0, 0.0)
+    pcl_pos = (0.0, 0.0, round(pcl_z0 + 18.0, 2))
+
+    # Broadcast illuminators (ATSC 3.0 UHF towers, well-separated in azimuth)
+    tx_presets = [
+        ("tx_atsc3_a", 539.0e6, 10_200.0, 25.0, 260.0),
+        ("tx_atsc3_b", 551.0e6, 11_800.0, 148.0, 290.0),
+        ("tx_atsc3_c", 563.0e6, 12_600.0, 268.0, 240.0),
+        ("tx_atsc3_d", 575.0e6, 9_400.0, 325.0, 210.0),
+    ]
+    illuminators: list[dict[str, Any]] = []
+    for name, freq_hz, rng_m, az_deg, tower_agl in tx_presets[: max(1, min(4, int(n_illuminators)))]:
+        ex = rng_m * math.sin(math.radians(az_deg))
+        ny = rng_m * math.cos(math.radians(az_deg))
+        gz = _bilinear_sample_grid(xs_m, ys_m, z_m, ex, ny)
+        illuminators.append({
+            "name": name,
+            "freq_hz": float(freq_hz),
+            "eirp_dbw": 55.0,
+            "bw_hz": 5.83e6,
+            "pos_enu_m": [round(ex, 1), round(ny, 1), round(gz + tower_agl, 1)],
+        })
+
+    # Distributed C2 receiver masts (2.4 - 5.2 km baseline around the central PCL mast)
+    rx_poses: list[EndpointPose] = []
+    c2_masts: list[dict[str, Any]] = []
+    for i in range(max(3, int(n_c2_masts))):
+        ang = 2.0 * math.pi * i / float(max(3, int(n_c2_masts))) + 0.35
+        r_m = 2_400.0 + 700.0 * (i % 3)
+        mx = r_m * math.cos(ang)
+        my = r_m * math.sin(ang)
+        mz = _bilinear_sample_grid(xs_m, ys_m, z_m, mx, my) + 22.0
+        mid = f"c2_mast_{i}"
+        rx_poses.append(EndpointPose(entity_id=mid, position_enu_m=(round(mx, 1), round(my, 1), round(mz, 1))))
+        c2_masts.append({"id": mid, "pos_enu_m": [round(mx, 1), round(my, 1), round(mz, 1)]})
+
+    # Foliage clutter patches around the PCL mast & valley approaches
+    foliage_zones = [
+        {"pos_enu_m": [420.0, 260.0, round(_bilinear_sample_grid(xs_m, ys_m, z_m, 420.0, 260.0) + 8.0, 1)], "depth_m": 25.0, "wind_area_m2": 800.0},
+        {"pos_enu_m": [-510.0, 380.0, round(_bilinear_sample_grid(xs_m, ys_m, z_m, -510.0, 380.0) + 8.0, 1)], "depth_m": 32.0, "wind_area_m2": 1100.0},
+        {"pos_enu_m": [180.0, -640.0, round(_bilinear_sample_grid(xs_m, ys_m, z_m, 180.0, -640.0) + 8.0, 1)], "depth_m": 22.0, "wind_area_m2": 650.0},
+    ]
+
+    ds = max(1, xs_m.size // 33)
+    scene = SceneManifest(
+        scene_id=f"synthetic_pcl_c2_{t_type}",
+        origin_lla=origin_lla,
+        vertical_datum="synthetic_local_msl",
+        planes=tuple(planes),
+        metadata={
+            "scene_kind": "synthetic_pcl_c2",
+            "terrain_type": t_type,
+            "carrier_hz": float(carrier_hz),
+            "pcl_rx_pos_enu_m": list(pcl_pos),
+            "ptz_pos_enu_m": [pcl_pos[0], pcl_pos[1], round(pcl_pos[2] + 2.5, 2)],
+            "illuminators": illuminators,
+            "c2_masts": c2_masts,
+            "foliage_zones": foliage_zones,
+            "dem_xs_m": np.round(xs_m[::ds], 1).tolist(),
+            "dem_ys_m": np.round(ys_m[::ds], 1).tolist(),
+            "dem_z_m": np.round(z_m[::ds, ::ds], 1).tolist(),
+            "material_revision": MATERIAL_REVISION,
+        },
+    )
+    return MultiSiteLayout(scene=scene, rx_poses=tuple(rx_poses), suggested_target_enu_m=(2_200.0, 1_400.0, 260.0))

@@ -207,3 +207,25 @@ DEFAULT_PROTOCOL_REGISTRY.register(
         notes="3GPP TS 38.211 5G NR 4-symbol SSB (127-len m-sequence PSS + Gold SSS) recovering exact PCI.",
     )
 )
+
+# Register full-spectrum HF (7 MHz) -> Ka (28 GHz) protocol profiles
+_FULL_SPECTRUM_PROFILES: tuple[ProtocolProfile, ...] = (
+    ProtocolProfile("hf.ft8.8gfsk", "fsk", 12_000.0, "costas_sync_symbol_recovery", "independently_decoded", "14.074 MHz HF FT8 8-GFSK (6.25 baud) with 3x7 Costas sync."),
+    ProtocolProfile("hf.stanag4285.psk", "psk", 9_600.0, "probe_sync_channel_est", "independently_decoded", "7.1 MHz STANAG 4285 8-PSK HF serial modem with 80-sym probe."),
+    ProtocolProfile("vhf.p25.c4fm", "lmr", 48_000.0, "tia102_frame_sync_match", "independently_decoded", "155 MHz VHF APCO P25 C4FM with 48-bit TIA-102 frame sync."),
+    ProtocolProfile("vhf.dmr.4fsk", "lmr", 48_000.0, "etsi_dmr_slot_sync_match", "independently_decoded", "160 MHz VHF DMR Tier II TDMA 4-FSK with 48-bit sync word."),
+    ProtocolProfile("broadcast.atsc3.cofdm", "broadcast", 6_912_000.0, "a321_bootstrap_sync_and_pilots", "independently_decoded", "539 MHz ATSC 3.0 A/321 ZC bootstrap + COFDM continual pilots."),
+    ProtocolProfile("iot.halow.80211ah", "wifi", 4_000_000.0, "stf_ltf_preamble_sync", "independently_decoded", "915 MHz IEEE 802.11ah Wi-Fi HaLow 2 MHz OFDM STF+LTF."),
+    ProtocolProfile("gnss.l5.e5a", "gnss", 20_460_000.0, "code_phase_acquisition_pcps", "independently_decoded", "1176.45 MHz GPS L5 / Galileo E5a 10230-chip I5/Q5 + NH10."),
+    ProtocolProfile("satcom.inmarsat.lband", "satellite", 400_000.0, "uw_sync_phase_lock", "independently_decoded", "1545 MHz L-band GEO satcom 16-APSK with 64-sym UW + pilots."),
+    ProtocolProfile("iot.ble.gfsk", "bluetooth", 4_000_000.0, "ble_access_addr_crc24", "independently_decoded", "2402 MHz BLE 5.x 1M GFSK (BT=0.5) + AA 0x8E89BED6 + CRC-24."),
+    ProtocolProfile("radar.sband.lfm_pulse", "radar", 20_000_000.0, "pulse_compression_pri_recovery", "independently_decoded", "2850 MHz S-band staggered-PRI 10 MHz LFM chirp radar."),
+    ProtocolProfile("cellular.nr5g.pusch", "cellular", 15_360_000.0, "nr_dmrs_slot_sync", "independently_decoded", "3550 MHz 5G NR n78 30 kHz SCS uplink slot + ZC DMRS."),
+    ProtocolProfile("wifi.80211ax.he", "wifi", 40_000_000.0, "he_ltf_channel_sync", "independently_decoded", "5800 MHz IEEE 802.11ax HE-OFDM 64-QAM + HE-STF/LTF."),
+    ProtocolProfile("uwb.ieee802154z.hrp", "uwb", 160_000_000.0, "ipatov_sfd_subns_toa", "independently_decoded", "6489.6 MHz HRP-UWB ternary Ipatov preamble + SFD."),
+    ProtocolProfile("radar.xband.fmcw", "radar", 50_000_000.0, "fmcw_chirp_slope_and_toa", "independently_decoded", "9410 MHz X-band 40 MHz triangle FMCW counter-UAS radar."),
+    ProtocolProfile("satcom.dvbs2x.ku", "dvb", 40_000_000.0, "plheader_sof_sync", "independently_decoded", "11.7 GHz Ku-band DVB-S2X 16-APSK RRC a=0.05 + SOF PLHEADER."),
+    ProtocolProfile("mmwave.nr5g.fr2", "cellular", 61_440_000.0, "fr2_ssb_beam_sync", "independently_decoded", "28 GHz Ka-band 5G NR FR2 n257 120 kHz SCS SSB + OFDM."),
+)
+for _fp in _FULL_SPECTRUM_PROFILES:
+    DEFAULT_PROTOCOL_REGISTRY.register(_fp)
