@@ -38,6 +38,7 @@ __all__ = [
     "apply_band_channel",
     "generate_protocol_burst",
     "verify_protocol_burst",
+    "verify_protocol_fec",
 ]
 
 
@@ -428,6 +429,18 @@ SPECTRUM_PROTOCOL_SPECS: dict[str, SpectrumProtocolSpec] = {
         sync_mechanism="Beam-swept Zadoff-Chu SSB + DMRS",
         highest_verified_layer="fr2_ssb_beam_sync",
         notes="Ka-band 28 GHz mmWave 5G NR FR2 wideband beam-swept burst.",
+    ),
+    "satcom.leo_ntn.ku_ofdm": SpectrumProtocolSpec(
+        profile_id="satcom.leo_ntn.ku_ofdm",
+        band="Ku",
+        family="satellite",
+        carrier_hz=11_950.0e6,
+        native_fs_hz=24_576_000.0,
+        occupied_bw_hz=18_000_000.0,
+        modulation="OFDM QPSK + (7,4) Hamming FEC + LEO Doppler chirp",
+        sync_mechanism="ZC-191 beacon + syndrome FEC verify",
+        highest_verified_layer="hamming74_fec_decoded",
+        notes="11.95 GHz Ku-band LEO-NTN OFDM downlink with Doppler rate (-24 kHz/s), Rician scintillation, and systematic (7,4) Hamming FEC.",
     ),
 }
 
@@ -945,6 +958,196 @@ def _gen_nr5g_fr2(rng: np.random.Generator, fs_hz: float, *, lead_pad: int = 160
     )
 
 
+_HAMMING74_G = np.array(
+    [
+        [1, 0, 0, 0, 1, 1, 0],
+        [0, 1, 0, 0, 1, 0, 1],
+        [0, 0, 1, 0, 0, 1, 1],
+        [0, 0, 0, 1, 1, 1, 1],
+    ],
+    dtype=np.int64,
+)
+_HAMMING74_H = np.array(
+    [
+        [1, 1, 0, 1, 1, 0, 0],
+        [1, 0, 1, 1, 0, 1, 0],
+        [0, 1, 1, 1, 0, 0, 1],
+    ],
+    dtype=np.int64,
+)
+
+
+def _hamming74_encode(info_bits: np.ndarray) -> np.ndarray:
+    b = np.asarray(info_bits, dtype=np.int64).ravel()
+    pad = (-b.size) % 4
+    if pad:
+        b = np.pad(b, (0, pad))
+    return ((b.reshape(-1, 4) @ _HAMMING74_G) % 2).ravel()
+
+
+def _hamming74_decode(coded_bits: np.ndarray) -> tuple[np.ndarray, int]:
+    c = np.asarray(coded_bits, dtype=np.int64).ravel()
+    n_cw = c.size // 7
+    cw = c[: n_cw * 7].reshape(n_cw, 7).copy()
+    syn = (cw @ _HAMMING74_H.T) % 2
+    n_corrected = 0
+    h_cols = _HAMMING74_H.T
+    for i in range(n_cw):
+        s = syn[i]
+        if np.any(s):
+            matches = np.all(h_cols == s[None, :], axis=1)
+            if np.any(matches):
+                cw[i, int(np.flatnonzero(matches)[0])] ^= 1
+                n_corrected += 1
+    return cw[:, :4].ravel(), n_corrected
+
+
+def _gen_leo_ntn_ku_ofdm(
+    rng: np.random.Generator,
+    fs_hz: float,
+    *,
+    lead_pad: int = 256,
+    df_dt_hz_s: float = -24_000.0,
+    rician_k_db: float = 11.0,
+) -> ProtocolBurstResult:
+    """11.95 GHz Ku-band LEO-NTN OFDM downlink with Doppler chirp, scintillation, and (7,4) Hamming FEC."""
+    nfft = 256
+    n_cp = 32
+    n_sc = 188
+    act_bins = (np.arange(n_sc) - n_sc // 2) % nfft
+    act_bins = act_bins[act_bins != 0]
+    n_act = act_bins.size
+
+    beacon_zc = _zadoff_chu(n_act, 67)
+    b_grid = np.zeros(nfft, dtype=np.complex128)
+    b_grid[act_bins] = beacon_zc
+    b_td = scipy_fft.ifft(b_grid) * math.sqrt(nfft)
+    beacon_sym = np.concatenate([b_td[-n_cp:], b_td])
+
+    n_data_syms = 8
+    bits_per_sym = 2 * n_act
+    total_coded_cap = n_data_syms * bits_per_sym
+    n_cw = total_coded_cap // 7
+    info_bits = rng.integers(0, 2, size=n_cw * 4, dtype=np.int64)
+    coded_bits = _hamming74_encode(info_bits)
+    tx_bits = np.pad(coded_bits, (0, total_coded_cap - coded_bits.size))
+
+    b_even = 1.0 - 2.0 * tx_bits[0::2]
+    b_odd = 1.0 - 2.0 * tx_bits[1::2]
+    qpsk_syms = ((b_even + 1j * b_odd) / math.sqrt(2.0)).reshape(n_data_syms, n_act)
+
+    chunks = [beacon_sym]
+    for si in range(n_data_syms):
+        g = np.zeros(nfft, dtype=np.complex128)
+        g[act_bins] = qpsk_syms[si]
+        td = scipy_fft.ifft(g) * math.sqrt(nfft)
+        chunks.append(np.concatenate([td[-n_cp:], td]))
+    body = np.concatenate(chunks)
+    iq_raw = np.concatenate([np.zeros(lead_pad, dtype=np.complex128), body, np.zeros(lead_pad, dtype=np.complex128)])
+
+    t = (np.arange(iq_raw.size, dtype=np.float64) - float(lead_pad)) / float(fs_hz)
+    chirp = np.exp(1j * math.pi * float(df_dt_hz_s) * (t * t))
+    k_lin = 10.0 ** (float(rician_k_db) / 10.0)
+    scint_ph = float(rng.uniform(0.0, 2.0 * math.pi))
+    scint_nlos = (1.0 / math.sqrt(2.0 * (k_lin + 1.0))) * np.exp(1j * (scint_ph + 2.0 * math.pi * 650.0 * t))
+    scint = math.sqrt(k_lin / (k_lin + 1.0)) + scint_nlos
+    iq = iq_raw * chirp * scint
+
+    return ProtocolBurstResult(
+        profile_id="satcom.leo_ntn.ku_ofdm",
+        iq=_unit_rms(iq),
+        fs_hz=float(fs_hz),
+        carrier_hz=11_950.0e6,
+        occupied_bw_hz=float(n_act * (fs_hz / nfft)),
+        sync_ref=_unit_rms(beacon_sym),
+        sync_start_sample=int(lead_pad),
+        metadata={
+            "nfft": nfft,
+            "n_cp": n_cp,
+            "act_bins": act_bins.tolist(),
+            "data_start_sample": int(lead_pad + beacon_sym.size),
+            "n_data_syms": n_data_syms,
+            "df_dt_hz_s": float(df_dt_hz_s),
+            "rician_k_db": float(rician_k_db),
+            "fec_scheme": "hamming_7_4",
+            "fec_info_bits": info_bits.tolist(),
+            "fec_coded_bits": coded_bits.tolist(),
+            "n_codewords": n_cw,
+        },
+    )
+
+
+def verify_protocol_fec(
+    iq: np.ndarray,
+    burst: ProtocolBurstResult,
+    *,
+    max_post_fec_ber: float = 0.02,
+) -> dict[str, Any]:
+    """De-chirp, equalize, demodulate, and Hamming-(7,4) FEC-decode a burst with FEC metadata."""
+    meta = burst.metadata
+    if "fec_info_bits" not in meta or "fec_coded_bits" not in meta:
+        return {"has_fec": False, "pre_fec_ber": 1.0, "post_fec_ber": 1.0, "codeword_pass_rate": 0.0, "fec_gain_ok": False}
+
+    y = np.asarray(iq, dtype=np.complex128).ravel()
+    fs = float(burst.fs_hz)
+    lead = int(burst.sync_start_sample)
+    nfft = int(meta["nfft"])
+    n_cp = int(meta["n_cp"])
+    sym_len = nfft + n_cp
+    act_bins = np.asarray(meta["act_bins"], dtype=np.int64)
+    n_data_syms = int(meta["n_data_syms"])
+    df_dt = float(meta.get("df_dt_hz_s", 0.0))
+
+    t = (np.arange(y.size, dtype=np.float64) - float(lead)) / fs
+    y_dc = y * np.exp(-1j * math.pi * df_dt * (t * t))
+
+    b_td = y_dc[lead + n_cp : lead + sym_len]
+    if b_td.size < nfft:
+        return {"has_fec": True, "pre_fec_ber": 1.0, "post_fec_ber": 1.0, "codeword_pass_rate": 0.0, "fec_gain_ok": False}
+    b_rx = scipy_fft.fft(b_td) / math.sqrt(nfft)
+    b_tx = _zadoff_chu(act_bins.size, 67)
+    h_est = b_rx[act_bins] / b_tx
+    h_safe = np.where(np.abs(h_est) > 1e-4, h_est, 1.0 + 0.0j)
+
+    d0 = int(meta["data_start_sample"])
+    rx_bits_l: list[np.ndarray] = []
+    for si in range(n_data_syms):
+        s0 = d0 + si * sym_len + n_cp
+        s_td = y_dc[s0 : s0 + nfft]
+        if s_td.size < nfft:
+            break
+        s_eq = (scipy_fft.fft(s_td) / math.sqrt(nfft))[act_bins] / h_safe
+        b_even = (s_eq.real < 0.0).astype(np.int64)
+        b_odd = (s_eq.imag < 0.0).astype(np.int64)
+        sym_bits = np.empty(2 * act_bins.size, dtype=np.int64)
+        sym_bits[0::2] = b_even
+        sym_bits[1::2] = b_odd
+        rx_bits_l.append(sym_bits)
+    if not rx_bits_l:
+        return {"has_fec": True, "pre_fec_ber": 1.0, "post_fec_ber": 1.0, "codeword_pass_rate": 0.0, "fec_gain_ok": False}
+
+    info_ref = np.asarray(meta["fec_info_bits"], dtype=np.int64)
+    coded_ref = np.asarray(meta["fec_coded_bits"], dtype=np.int64)
+    rx_coded = np.concatenate(rx_bits_l)[: coded_ref.size]
+    pre_ber = float(np.mean(rx_coded != coded_ref))
+    dec_info, n_corr = _hamming74_decode(rx_coded)
+    dec_info = dec_info[: info_ref.size]
+    post_ber = float(np.mean(dec_info != info_ref))
+    n_cw = max(1, info_ref.size // 4)
+    cw_ok = np.all(dec_info.reshape(n_cw, 4) == info_ref.reshape(n_cw, 4), axis=1)
+    cw_rate = float(np.mean(cw_ok))
+    fec_gain_ok = bool(post_ber <= float(max_post_fec_ber) and post_ber <= pre_ber + 1e-6)
+    return {
+        "has_fec": True,
+        "fec_scheme": str(meta.get("fec_scheme", "hamming_7_4")),
+        "pre_fec_ber": round(pre_ber, 5),
+        "post_fec_ber": round(post_ber, 5),
+        "codewords_corrected": int(n_corr),
+        "codeword_pass_rate": round(cw_rate, 4),
+        "fec_gain_ok": fec_gain_ok,
+    }
+
+
 _GENERATORS: dict[str, Callable[..., ProtocolBurstResult]] = {
     "hf.ft8.8gfsk": _gen_ft8,
     "hf.stanag4285.psk": _gen_stanag4285,
@@ -962,6 +1165,7 @@ _GENERATORS: dict[str, Callable[..., ProtocolBurstResult]] = {
     "radar.xband.fmcw": _gen_xband_fmcw,
     "satcom.dvbs2x.ku": _gen_dvbs2x_ku,
     "mmwave.nr5g.fr2": _gen_nr5g_fr2,
+    "satcom.leo_ntn.ku_ofdm": _gen_leo_ntn_ku_ofdm,
 }
 
 

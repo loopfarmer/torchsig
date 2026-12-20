@@ -438,6 +438,27 @@ def _segment_triangle_hits(
         return np.zeros(0, dtype=np.int32), np.zeros(0, dtype=np.float64)
 
     d_vec = p1 - p0
+    # Vectorized 3D ray-AABB slab pre-filter before Moller-Trumbore cross products
+    if idx.size > 16:
+        inv_d = np.where(np.abs(d_vec) > 1e-12, 1.0 / np.where(np.abs(d_vec) > 1e-12, d_vec, 1.0), 0.0)
+        b_min = mesh.aabb_min[idx] - 1e-6
+        b_max = mesh.aabb_max[idx] + 1e-6
+        t_min = np.zeros(idx.size, dtype=np.float64)
+        t_max = np.ones(idx.size, dtype=np.float64)
+        slab_ok = np.ones(idx.size, dtype=bool)
+        for ax in range(3):
+            if abs(float(d_vec[ax])) <= 1e-12:
+                slab_ok &= (p0[ax] >= b_min[:, ax]) & (p0[ax] <= b_max[:, ax])
+            else:
+                ta = (b_min[:, ax] - p0[ax]) * inv_d[ax]
+                tb = (b_max[:, ax] - p0[ax]) * inv_d[ax]
+                t_min = np.maximum(t_min, np.minimum(ta, tb))
+                t_max = np.minimum(t_max, np.maximum(ta, tb))
+        slab_ok &= (t_max >= t_min) & (t_max > t_eps) & (t_min < 1.0 - t_eps)
+        if not np.any(slab_ok):
+            return np.zeros(0, dtype=np.int32), np.zeros(0, dtype=np.float64)
+        idx = idx[slab_ok]
+
     e1 = mesh.e1[idx]
     e2 = mesh.e2[idx]
     h = np.cross(d_vec[None, :], e2)
@@ -852,23 +873,54 @@ class GeometricRTChannelProvider:
                 spec_groups = np.concatenate((nt_keep, tr_keep)) if (nt_keep.size > 0 and tr_keep.size > 0) else (nt_keep if nt_keep.size > 0 else tr_keep)
             else:
                 spec_groups = range(n_grp)
-            for g_i in spec_groups:
+            spec_arr = np.asarray(spec_groups, dtype=np.int64) if not isinstance(spec_groups, np.ndarray) else spec_groups
+            if spec_arr.size > 0:
+                # Vectorized same-side check, mirror projection, plane hit & AABB slab pre-filter!
+                n_all = mesh.grp_normal[spec_arr]
+                d_all = mesh.grp_d[spec_arr]
+                s_tx_a = n_all @ p_tx - d_all
+                s_rx_a = n_all @ p_rx - d_all
+                same_side = (s_tx_a * s_rx_a) > 1e-12
+                spec_arr = spec_arr[same_side]
+                if spec_arr.size > 0:
+                    n_s = mesh.grp_normal[spec_arr]
+                    d_s = mesh.grp_d[spec_arr]
+                    st_s = s_tx_a[same_side]
+                    p_img_s = p_tx[None, :] - 2.0 * st_s[:, None] * n_s
+                    vec_s = p_rx[None, :] - p_img_s
+                    den_s = np.einsum("ij,ij->i", n_s, vec_s)
+                    valid_d = np.abs(den_s) >= 1e-12
+                    t_s = np.zeros(spec_arr.size, dtype=np.float64)
+                    t_s[valid_d] = (d_s[valid_d] - np.einsum("ij,ij->i", n_s[valid_d], p_img_s[valid_d])) / den_s[valid_d]
+                    valid_t = valid_d & (t_s > 1e-6) & (t_s < 1.0 - 1e-6)
+                    if np.any(valid_t):
+                        spec_arr = spec_arr[valid_t]
+                        p_img_s = p_img_s[valid_t]
+                        p_hit_s = p_img_s + t_s[valid_t, None] * vec_s[valid_t]
+                        in_box = np.all(
+                            (p_hit_s >= (mesh.grp_aabb_min[spec_arr] - 1e-5))
+                            & (p_hit_s <= (mesh.grp_aabb_max[spec_arr] + 1e-5)),
+                            axis=1,
+                        )
+                        spec_arr = spec_arr[in_box]
+                        p_img_s = p_img_s[in_box]
+                        p_hit_s = p_hit_s[in_box]
+                        n_s = n_s[valid_t][in_box]
+                    else:
+                        spec_arr = np.zeros(0, dtype=np.int64)
+                        p_img_s = np.zeros((0, 3), dtype=np.float64)
+                        p_hit_s = np.zeros((0, 3), dtype=np.float64)
+                        n_s = np.zeros((0, 3), dtype=np.float64)
+            else:
+                p_img_s = np.zeros((0, 3), dtype=np.float64)
+                p_hit_s = np.zeros((0, 3), dtype=np.float64)
+                n_s = np.zeros((0, 3), dtype=np.float64)
+
+            for row_i, g_i in enumerate(spec_arr):
                 g_i = int(g_i)
-                n_g = mesh.grp_normal[g_i]
-                d_g = float(mesh.grp_d[g_i])
-                s_tx = float(np.dot(n_g, p_tx)) - d_g
-                s_rx = float(np.dot(n_g, p_rx)) - d_g
-                if s_tx * s_rx <= 1e-12:
-                    continue
-                p_img = self._mirror_point(p_tx, n_g, d_g)
-                vec = p_rx - p_img
-                denom = float(np.dot(n_g, vec))
-                if abs(denom) < 1e-12:
-                    continue
-                t_hit = (d_g - float(np.dot(n_g, p_img))) / denom
-                if not (1e-6 < t_hit < 1.0 - 1e-6):
-                    continue
-                p_hit = p_img + t_hit * vec
+                n_g = n_s[row_i]
+                p_img = p_img_s[row_i]
+                p_hit = p_hit_s[row_i]
                 if not _point_in_plane_group(mesh, g_i, p_hit):
                     continue
                 h1, _ = _segment_triangle_hits(mesh, p_tx, p_hit, ignore_plane_ids=(g_i,))

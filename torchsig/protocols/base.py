@@ -225,6 +225,7 @@ _FULL_SPECTRUM_PROFILES: tuple[ProtocolProfile, ...] = (
     ProtocolProfile("uwb.ieee802154z.hrp", "uwb", 160_000_000.0, "ipatov_sfd_subns_toa", "independently_decoded", "6489.6 MHz HRP-UWB ternary Ipatov preamble + SFD."),
     ProtocolProfile("radar.xband.fmcw", "radar", 50_000_000.0, "fmcw_chirp_slope_and_toa", "independently_decoded", "9410 MHz X-band 40 MHz triangle FMCW counter-UAS radar."),
     ProtocolProfile("satcom.dvbs2x.ku", "dvb", 40_000_000.0, "plheader_sof_sync", "independently_decoded", "11.7 GHz Ku-band DVB-S2X 16-APSK RRC a=0.05 + SOF PLHEADER."),
+    ProtocolProfile("satcom.leo_ntn.ku_ofdm", "satellite", 24_576_000.0, "hamming74_fec_decoded", "independently_decoded", "11.95 GHz Ku-band LEO-NTN OFDM with Doppler chirp, Rician scintillation, and (7,4) Hamming FEC."),
     ProtocolProfile("mmwave.nr5g.fr2", "cellular", 61_440_000.0, "fr2_ssb_beam_sync", "independently_decoded", "28 GHz Ka-band 5G NR FR2 n257 120 kHz SCS SSB + OFDM."),
 )
 for _fp in _FULL_SPECTRUM_PROFILES:

@@ -18,12 +18,12 @@ from torchsig.protocols.spectrum_suite import (
 def test_catalog_registers_all_16_new_profiles() -> None:
     cat = SpectrumProtocolCatalog()
     ids = cat.list_full_spectrum_ids()
-    assert len(ids) == 16
+    assert len(ids) == 17
     assert ids[0] == "hf.stanag4285.psk"
     assert ids[-1] == "mmwave.nr5g.fr2"
     registered_ids = {p.profile_id for p in DEFAULT_PROTOCOL_REGISTRY.list_profiles()}
     assert set(ids).issubset(registered_ids)
-    assert len(registered_ids) >= 30
+    assert len(registered_ids) >= 31
 
 
 @pytest.mark.parametrize("profile_id", sorted(SPECTRUM_PROTOCOL_SPECS.keys()))
