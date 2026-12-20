@@ -7,12 +7,16 @@ from typing import TYPE_CHECKING, Any
 from torchsig._lazy import lazy_dir, lazy_getattr
 
 if TYPE_CHECKING:
+    from . import channels as channels
     from . import datasets as datasets
+    from . import gnss_constellation as gnss_constellation
+    from . import multisite_scenario as multisite_scenario
+    from . import sigmf_export as sigmf_export
     from . import transforms as transforms
     from . import types as types
     from . import utils as utils
 
-__all__ = ["datasets", "transforms", "types", "utils"]
+__all__ = ["channels", "datasets", "gnss_constellation", "multisite_scenario", "sigmf_export", "transforms", "types", "utils"]
 _EXPORTS = {name: (f"{__name__}.{name}", None) for name in __all__}
 
 

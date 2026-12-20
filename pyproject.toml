@@ -56,6 +56,21 @@ sigmf = [
     "sigmf",
 ]
 
+rt = [
+    "sionna-rt==2.2.1",
+    "mitsuba==3.9.1",
+    "drjit==1.5.0",
+    "trimesh>=4.0",
+]
+
+content = [
+    "httpx>=0.27",
+]
+
+interop = [
+    "scapy>=2.5",
+]
+
 all = [
     "torchsig[train,viz,image,sigmf]",
 ]
@@ -112,6 +127,7 @@ Issues = "https://github.com/TorchDSP/torchsig/issues"
 
 [project.scripts]
 torchsig-generate = "torchsig.cli.generate:main"
+torchsig-session = "torchsig.cli.session:main"
 
 [tool.setuptools.packages.find]
 where = ["."]
@@ -140,9 +156,9 @@ markers = [
 ]
 # addopts = "-m 'not full' --cov=torchsig --cov-report=xml --cov-report=term-missing --junitxml=report.xml"
 addopts = "-m 'not full'"
-testpaths = ["tests", "benchmarks"]
-python_files = ["benchmark_*.py", "test_*.py"]
-python_functions = ["test_*", "benchmark_*"]
+testpaths = ["tests"]
+python_files = ["test_*.py"]
+python_functions = ["test_*"]
 
 [tool.ruff]
 line-length = 200

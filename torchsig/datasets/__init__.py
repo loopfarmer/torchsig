@@ -11,6 +11,7 @@ if TYPE_CHECKING:
     from . import datamodules as datamodules
     from . import dataset_utils as dataset_utils
     from . import datasets as datasets
+    from . import sessions as sessions
     from . import split_manifest as split_manifest
     from . import structured as structured
     from .cochannel import OVERLAP_REGIME_NAMES as OVERLAP_REGIME_NAMES
@@ -22,6 +23,12 @@ if TYPE_CHECKING:
     from .datamodules import TorchSigDataModule as TorchSigDataModule
     from .datasets import SafeTorchSigIterableDataset as SafeTorchSigIterableDataset
     from .datasets import TorchSigIterableDataset as TorchSigIterableDataset
+    from .sessions import SessionMaterializationItem as SessionMaterializationItem
+    from .sessions import SessionMaterializer as SessionMaterializer
+    from .sessions import SessionSidecarIndex as SessionSidecarIndex
+    from .sessions import SessionWindowDataset as SessionWindowDataset
+    from .sessions import TruthLevel as TruthLevel
+    from .sessions import validate_gpu_impairments_ledger as validate_gpu_impairments_ledger
     from .split_manifest import DatasetSplitManifest as DatasetSplitManifest
     from .split_manifest import ManifestProvenance as ManifestProvenance
     from .split_manifest import MembershipReference as MembershipReference
@@ -37,8 +44,15 @@ _EXPORTS = {
     "datamodules": ("torchsig.datasets.datamodules", None),
     "dataset_utils": ("torchsig.datasets.dataset_utils", None),
     "datasets": ("torchsig.datasets.datasets", None),
+    "sessions": ("torchsig.datasets.sessions", None),
     "split_manifest": ("torchsig.datasets.split_manifest", None),
     "structured": ("torchsig.datasets.structured", None),
+    "SessionMaterializationItem": ("torchsig.datasets.sessions", "SessionMaterializationItem"),
+    "SessionMaterializer": ("torchsig.datasets.sessions", "SessionMaterializer"),
+    "SessionSidecarIndex": ("torchsig.datasets.sessions", "SessionSidecarIndex"),
+    "SessionWindowDataset": ("torchsig.datasets.sessions", "SessionWindowDataset"),
+    "TruthLevel": ("torchsig.datasets.sessions", "TruthLevel"),
+    "validate_gpu_impairments_ledger": ("torchsig.datasets.sessions", "validate_gpu_impairments_ledger"),
     "OVERLAP_REGIMES": ("torchsig.datasets.cochannel", "OVERLAP_REGIMES"),
     "OVERLAP_REGIME_NAMES": ("torchsig.datasets.cochannel", "OVERLAP_REGIME_NAMES"),
     "CoChannelStemDataset": ("torchsig.datasets.cochannel", "CoChannelStemDataset"),
