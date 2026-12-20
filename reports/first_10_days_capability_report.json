@@ -1,0 +1,109 @@
+{
+  "schema_version": "first_10_days_capability_report_v1",
+  "timestamp_utc": "2026-12-15T03:35:49.812057+00:00",
+  "torchsig_version": "3.0.0.dev0",
+  "corpus_summary": {
+    "collection_id": "torchsig_phase0_frozen_real_iq_v1",
+    "num_assets": 4,
+    "audit_passed": true
+  },
+  "legacy_baseline_summary": {
+    "bpsk": {
+      "signal_generator": "bpsk",
+      "num_samples": 8,
+      "sample_rate_hz": 10000000.0,
+      "samples_per_item": 262144,
+      "iq_sha256": "50c2490e9b03cfce9073ec6176416c7c0400984c7f83ad5892bca9f607eab1d2",
+      "wall_seconds": 0.142561,
+      "iq_seconds": 0.2097152,
+      "iq_seconds_per_wall_second": 1.471,
+      "samples_per_second": 14710533.2,
+      "peak_python_mb": 24.772
+    },
+    "fm": {
+      "signal_generator": "fm",
+      "num_samples": 8,
+      "sample_rate_hz": 10000000.0,
+      "samples_per_item": 262144,
+      "iq_sha256": "68b0cb492c2e475eb5305a8f4a16bd6a753088c842345d8056bc67ec61b73d19",
+      "wall_seconds": 0.189273,
+      "iq_seconds": 0.2097152,
+      "iq_seconds_per_wall_second": 1.108,
+      "samples_per_second": 11080047.6,
+      "peak_python_mb": 21.674
+    },
+    "80211a": {
+      "signal_generator": "80211a",
+      "num_samples": 8,
+      "sample_rate_hz": 10000000.0,
+      "samples_per_item": 262144,
+      "iq_sha256": "4138a7e4c90446094fa55665c3b883c527d4052c82ae9771f92c1c0790863708",
+      "wall_seconds": 0.588533,
+      "iq_seconds": 0.2097152,
+      "iq_seconds_per_wall_second": 0.356,
+      "samples_per_second": 3563354.2,
+      "peak_python_mb": 19.668
+    }
+  },
+  "fm_stereo_rds_benchmark": {
+    "sample_rate_hz": 480000.0,
+    "duration_s": 2.0,
+    "wall_seconds": 0.1618,
+    "iq_seconds_per_wall_second": 12.359,
+    "samples_per_second": 5932323.6,
+    "peak_python_mb": 154.583,
+    "checkpoint_build_seconds": 0.1106,
+    "random_seek_48k_ms": 19.15,
+    "pilot_freq_hz": 19000.854,
+    "rds_groups_decoded": 21,
+    "ps_name": "TESTFM  ",
+    "radio_text": "TORCHSIG SESSION"
+  },
+  "wifi_11a_benchmark": {
+    "sample_rate_hz": 20000000.0,
+    "total_samples": 29040,
+    "iq_seconds": 0.001452,
+    "wall_seconds": 0.0612,
+    "iq_seconds_per_wall_second": 0.0237,
+    "samples_per_second": 474555.7,
+    "peak_python_mb": 44.109,
+    "sha256_match": true
+  },
+  "sionna_rt_benchmark": {
+    "available": true,
+    "cold_solve_s": 1.3914,
+    "cached_solve_ms": 0.726,
+    "versions": {
+      "sionna-rt": "2.2.1",
+      "mitsuba": "3.9.1",
+      "drjit": "1.5.0",
+      "trimesh": "5.2.5"
+    }
+  },
+  "interop_tools": {
+    "docker_daemon_running": false,
+    "interop_image_tag": "torchsig-interop:24.04",
+    "interop_image_present": false,
+    "host_tools": {
+      "docker": true,
+      "ffmpeg": false,
+      "sox": false,
+      "gnuradio-companion": false,
+      "grcc": false,
+      "redsea": false,
+      "tshark": false,
+      "dump1090": false,
+      "gnss-sdr": false,
+      "rtl_433": false,
+      "ais-catcher": false,
+      "ns3": false,
+      "piper": false,
+      "lms": true,
+      "ollama": false
+    },
+    "host_tool_paths": {
+      "docker": "docker",
+      "lms": "lms"
+    }
+  }
+}

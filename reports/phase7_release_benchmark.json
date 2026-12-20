@@ -1,0 +1,164 @@
+{
+  "generated_utc": "2026-12-16T20:14:42.298294+00:00",
+  "open_iq_corpus": {
+    "collection_id": "open_iq_bench_v1",
+    "asset_count": 4,
+    "split_counts": {
+      "train": 1,
+      "validation": 1,
+      "test": 2
+    },
+    "audit_passed": true,
+    "assets": [
+      {
+        "asset_id": "panoradio_hf_subset",
+        "split": "test",
+        "sha256": "2c264f80ec72429b41ed4cfffac7bd5c4f7df0751e984658ce883ad992debba8",
+        "bytes": 5469169,
+        "sample_rate_hz": 6000.0
+      },
+      {
+        "asset_id": "chicago_am_slice",
+        "split": "test",
+        "sha256": "5d994c2c89ccb8d60bf0313b6f6cd5dc1d17612406454615f1eedd89e6d4b770",
+        "bytes": 2097152,
+        "sample_rate_hz": 1920000.0
+      },
+      {
+        "asset_id": "intelsat37e_cband",
+        "split": "validation",
+        "sha256": "dd15c23fd5d0c1fea1f593b3b5385e081401cfa55e9f2f958b3bfa4549932292",
+        "bytes": 4773064,
+        "sample_rate_hz": 500.0
+      },
+      {
+        "asset_id": "radioml2018_samples",
+        "split": "train",
+        "sha256": "f4e8812346a988ef59cb1aeb4f17853f191d67673b7e100615f4ff9a24158528",
+        "bytes": 7381290,
+        "sample_rate_hz": 200000.0
+      }
+    ]
+  },
+  "docker_decoders": [
+    {
+      "decoder": "redsea",
+      "passed": true,
+      "wall_s": 1.5869713749852963,
+      "details": {
+        "groups": 49,
+        "pi": "0x2026",
+        "ps": "PHASE7  ",
+        "rt": "TORCHSIG PHASE7 VERIFIED"
+      }
+    },
+    {
+      "decoder": "gr-ieee802-11+tshark",
+      "passed": true,
+      "wall_s": 2.6355667920433916,
+      "details": {
+        "frames": 4,
+        "ssids": [
+          "PHASE7_WIFI"
+        ],
+        "sha_match": true,
+        "recovered_bytes": 48
+      }
+    },
+    {
+      "decoder": "dump1090-mutability",
+      "passed": true,
+      "wall_s": 0.5664806669810787,
+      "details": {
+        "icao24": "ABCDEF",
+        "callsign": "TORCH77"
+      }
+    },
+    {
+      "decoder": "pyais",
+      "passed": true,
+      "wall_s": 0.47164016601163894,
+      "details": {
+        "count": 3,
+        "mmsi": 366123456,
+        "speed": 14.2
+      }
+    },
+    {
+      "decoder": "rtl_433",
+      "passed": true,
+      "wall_s": 0.4228044589981437,
+      "details": {
+        "time": "@0.010000s",
+        "model": "Nexus-TH",
+        "id": 115,
+        "channel": 2,
+        "battery_ok": 1,
+        "temperature_C": 23.4,
+        "humidity": 57
+      }
+    },
+    {
+      "decoder": "gnss-sdr",
+      "passed": true,
+      "wall_s": 58.81146900000749,
+      "details": {
+        "prn": 1,
+        "tracking_started": true
+      }
+    },
+    {
+      "decoder": "gr-lora_sdr",
+      "passed": true,
+      "wall_s": 0.6664457499864511,
+      "details": {
+        "crc_valid": true,
+        "payload_matched": true
+      }
+    },
+    {
+      "decoder": "gr-iridium+iridium-parser",
+      "passed": true,
+      "wall_s": 55.650553832994774,
+      "details": {
+        "ira_bursts": 4,
+        "ira_ok": true
+      }
+    },
+    {
+      "decoder": "py3gpp",
+      "passed": true,
+      "wall_s": 1.1150657089892775,
+      "details": {
+        "n_id_2": 2,
+        "n_id_1": 167,
+        "pci": 503,
+        "dmrs_corr": 0.9998589950362612
+      }
+    }
+  ],
+  "pure_python_services": [
+    {
+      "service": "iot.lora.css",
+      "passed": true,
+      "wall_s": 0.014709042035974562
+    },
+    {
+      "service": "satellite.iridium.ring_alert",
+      "passed": true,
+      "wall_s": 0.0024024590384215117
+    },
+    {
+      "service": "cellular.nr.ssb",
+      "passed": true,
+      "wall_s": 0.2578717910218984,
+      "pci": 503
+    },
+    {
+      "service": "orbital_ntn",
+      "passed": true,
+      "wall_s": 0.0004157919902354479
+    }
+  ],
+  "all_passed": true
+}

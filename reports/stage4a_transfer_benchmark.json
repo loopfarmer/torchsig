@@ -1,0 +1,175 @@
+{
+  "generated_utc": "2026-12-16T02:08:37.838036+00:00",
+  "elapsed_s": 41.3,
+  "seeds": [
+    101,
+    202,
+    303
+  ],
+  "sample_rate_hz": 6000.0,
+  "window_samples": 2048,
+  "train_per_class": 240,
+  "val_per_class": 60,
+  "real_benchmarks": {
+    "panoradio_hf_n": 135,
+    "chicago_mw_am_n": 16,
+    "chicago_mw_stations_khz": [
+      670,
+      890,
+      1470,
+      720,
+      1000,
+      1490,
+      950,
+      1240,
+      1120,
+      1540,
+      560,
+      1650,
+      1040,
+      830,
+      1160,
+      990
+    ]
+  },
+  "arms": {
+    "A_legacy_am_modulator": {
+      "val_f1_mean": 0.5959452833928484,
+      "val_f1_std": 0.005469889046728071,
+      "pano_am_ssb_f1_mean": 0.8700517379753774,
+      "pano_am_ssb_f1_std": 0.06886936555734957,
+      "pano_raw_3way_f1_mean": 0.5921779653233442,
+      "pano_raw_3way_f1_std": 0.059172347852626116,
+      "pano_conj_3way_f1_mean": 0.5655219315284018,
+      "pano_conj_3way_f1_std": 0.018850727376271643,
+      "chicago_am_recall_mean": 0.9791666666666666,
+      "chicago_am_recall_std": 0.02946278254943948,
+      "c2st_auroc_panoradio": 0.994238683127572,
+      "c2st_auroc_chicago_am": 0.98046875,
+      "pano_conj_3way_by_snr": {
+        "5": 0.6108641975308641,
+        "10": 0.5577957753149568,
+        "15": 0.46536566881394464,
+        "20": 0.5662270390901432,
+        "25": 0.561620259560763
+      },
+      "ledger_audit_ok": true
+    },
+    "B_am_emitter_noise": {
+      "val_f1_mean": 1.0,
+      "val_f1_std": 0.0,
+      "pano_am_ssb_f1_mean": 0.9621474904209318,
+      "pano_am_ssb_f1_std": 0.013460018918117433,
+      "pano_raw_3way_f1_mean": 0.321969898916244,
+      "pano_raw_3way_f1_std": 0.005881204713537459,
+      "pano_conj_3way_f1_mean": 0.941969432953247,
+      "pano_conj_3way_f1_std": 0.029725844642509592,
+      "chicago_am_recall_mean": 0.9791666666666666,
+      "chicago_am_recall_std": 0.02946278254943948,
+      "c2st_auroc_panoradio": 0.9999634202103338,
+      "c2st_auroc_chicago_am": 1.0,
+      "pano_conj_3way_by_snr": {
+        "5": 0.92046783625731,
+        "10": 0.9438945948749872,
+        "15": 0.938654662567706,
+        "20": 0.9554998607630186,
+        "25": 0.9392708350396689
+      },
+      "ledger_audit_ok": true
+    },
+    "C_am_emitter_speech": {
+      "val_f1_mean": 0.9888865734844936,
+      "val_f1_std": 0.007859470844505872,
+      "pano_am_ssb_f1_mean": 0.9859986382332752,
+      "pano_am_ssb_f1_std": 0.004040097149999303,
+      "pano_raw_3way_f1_mean": 0.3319192884410276,
+      "pano_raw_3way_f1_std": 0.0046518677789055595,
+      "pano_conj_3way_f1_mean": 0.9704093948097454,
+      "pano_conj_3way_f1_std": 0.005994748873382778,
+      "chicago_am_recall_mean": 0.9791666666666666,
+      "chicago_am_recall_std": 0.02946278254943948,
+      "c2st_auroc_panoradio": 0.9682853223593965,
+      "c2st_auroc_chicago_am": 0.9947916666666666,
+      "pano_conj_3way_by_snr": {
+        "5": 1.0,
+        "10": 1.0,
+        "15": 0.9611850138165927,
+        "20": 0.9520823024659343,
+        "25": 0.9378968936502478
+      },
+      "ledger_audit_ok": true
+    },
+    "F0_full_session": {
+      "val_f1_mean": 0.9851820979078552,
+      "val_f1_std": 0.005240011195103383,
+      "pano_am_ssb_f1_mean": 0.9743164475365749,
+      "pano_am_ssb_f1_std": 0.01851293612895505,
+      "pano_raw_3way_f1_mean": 0.33604538599574435,
+      "pano_raw_3way_f1_std": 0.011292319822067812,
+      "pano_conj_3way_f1_mean": 0.9628365722868719,
+      "pano_conj_3way_f1_std": 0.02192174812685673,
+      "chicago_am_recall_mean": 0.9791666666666666,
+      "chicago_am_recall_std": 0.02946278254943948,
+      "c2st_auroc_panoradio": 0.9602011888431642,
+      "c2st_auroc_chicago_am": 0.97265625,
+      "pano_conj_3way_by_snr": {
+        "5": 0.9639119165434954,
+        "10": 0.9762962962962964,
+        "15": 0.9723239723239724,
+        "20": 0.9634491680527487,
+        "25": 0.9402209226770629
+      },
+      "ledger_audit_ok": true
+    }
+  },
+  "paired_deltas": {
+    "B_vs_A": {
+      "am_vs_ssb_f1": {
+        "delta_mean": 0.09209575244555442,
+        "ci95_low": 0.05184449105472721,
+        "ci95_high": 0.13741098050624062
+      },
+      "conj_3way_f1": {
+        "delta_mean": 0.3764475014248451,
+        "ci95_low": 0.320691729127897,
+        "ci95_high": 0.432981451208495
+      }
+    },
+    "C_vs_B": {
+      "am_vs_ssb_f1": {
+        "delta_mean": 0.02385114781234332,
+        "ci95_low": -0.0035291839843784516,
+        "ci95_high": 0.05661588104816349
+      },
+      "conj_3way_f1": {
+        "delta_mean": 0.02843996185649844,
+        "ci95_low": -0.009674913989681094,
+        "ci95_high": 0.06777653319694399
+      }
+    },
+    "F0_vs_C": {
+      "am_vs_ssb_f1": {
+        "delta_mean": -0.01168219069670029,
+        "ci95_low": -0.02963752716228512,
+        "ci95_high": 0.002361119401475304
+      },
+      "conj_3way_f1": {
+        "delta_mean": -0.007572822522873539,
+        "ci95_low": -0.029413815790509806,
+        "ci95_high": 0.01240004812714049
+      }
+    },
+    "F0_vs_A": {
+      "am_vs_ssb_f1": {
+        "delta_mean": 0.10426470956119745,
+        "ci95_low": 0.054023808266676014,
+        "ci95_high": 0.1557412558390546
+      },
+      "conj_3way_f1": {
+        "delta_mean": 0.39731464075847,
+        "ci95_low": 0.34257179085739126,
+        "ci95_high": 0.45475093696278823
+      }
+    }
+  }
+}

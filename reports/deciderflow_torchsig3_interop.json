@@ -1,0 +1,156 @@
+{
+  "generated_utc": "2026-12-16T15:27:25.774338+00:00",
+  "bundle_dir": "v4_clean_ts3_multiservice_cand",
+  "episode_scenario": "community_garden",
+  "audio_backend": "macos_say",
+  "cases": [
+    {
+      "case": "am_dsb_speech_64k",
+      "sample_rate_hz": 64000.0,
+      "num_samples": 65536,
+      "signal_duration_s": 1.024,
+      "wall_ms": 24.35,
+      "rtf": 0.024,
+      "native_backend": "cpp_native",
+      "n_slices": 1,
+      "n_observations": 1,
+      "n_active_tracks": 1,
+      "top_predicted_labels": {
+        "am-dsb": 1
+      },
+      "modalities": {
+        "ANALOG_NB": 1
+      },
+      "mean_confidence": 0.7177,
+      "mean_ood_score": 0.0,
+      "ood_fraction": 0.0
+    },
+    {
+      "case": "am_usb_speech_64k",
+      "sample_rate_hz": 64000.0,
+      "num_samples": 65536,
+      "signal_duration_s": 1.024,
+      "wall_ms": 12.76,
+      "rtf": 0.012,
+      "native_backend": "cpp_native",
+      "n_slices": 1,
+      "n_observations": 1,
+      "n_active_tracks": 1,
+      "top_predicted_labels": {
+        "am-usb": 1
+      },
+      "modalities": {
+        "ANALOG_NB": 1
+      },
+      "mean_confidence": 0.8835,
+      "mean_ood_score": 0.0,
+      "ood_fraction": 0.0
+    },
+    {
+      "case": "am_lsb_speech_64k",
+      "sample_rate_hz": 64000.0,
+      "num_samples": 65536,
+      "signal_duration_s": 1.024,
+      "wall_ms": 12.81,
+      "rtf": 0.013,
+      "native_backend": "cpp_native",
+      "n_slices": 1,
+      "n_observations": 1,
+      "n_active_tracks": 1,
+      "top_predicted_labels": {
+        "am-lsb": 1
+      },
+      "modalities": {
+        "ANALOG_NB": 1
+      },
+      "mean_confidence": 0.8835,
+      "mean_ood_score": 0.0,
+      "ood_fraction": 0.0
+    },
+    {
+      "case": "fm_rds_stereo_480k",
+      "sample_rate_hz": 480000.0,
+      "num_samples": 65536,
+      "signal_duration_s": 0.13653,
+      "wall_ms": 15.38,
+      "rtf": 0.113,
+      "native_backend": "cpp_native",
+      "n_slices": 1,
+      "n_observations": 1,
+      "n_active_tracks": 1,
+      "top_predicted_labels": {
+        "fm": 1
+      },
+      "modalities": {
+        "ANALOG_NB": 1
+      },
+      "mean_confidence": 0.5444,
+      "mean_ood_score": 0.0,
+      "ood_fraction": 0.0
+    },
+    {
+      "case": "wifi_11g_udp_20m",
+      "sample_rate_hz": 20000000.0,
+      "num_samples": 32768,
+      "signal_duration_s": 0.00164,
+      "wall_ms": 983.21,
+      "rtf": 600.105,
+      "native_backend": "cpp_native",
+      "n_slices": 7,
+      "n_observations": 7,
+      "n_active_tracks": 7,
+      "top_predicted_labels": {
+        "ofdm-64": 7
+      },
+      "modalities": {
+        "FHSS_TRACK": 3,
+        "WIDEBAND_BURST": 4
+      },
+      "mean_confidence": 0.5158,
+      "mean_ood_score": 6.4654,
+      "ood_fraction": 1.0
+    },
+    {
+      "case": "gps_l1ca_clean_4p092m",
+      "sample_rate_hz": 4092000.0,
+      "num_samples": 32768,
+      "signal_duration_s": 0.00801,
+      "wall_ms": 123.5,
+      "rtf": 15.422,
+      "native_backend": "cpp_native",
+      "n_slices": 0,
+      "n_observations": 1,
+      "n_active_tracks": 1,
+      "top_predicted_labels": {
+        "gps-l1ca": 1
+      },
+      "modalities": {
+        "GNSS_DSSS": 1
+      },
+      "mean_confidence": 0.99,
+      "mean_ood_score": 0.0,
+      "ood_fraction": 0.0
+    },
+    {
+      "case": "gps_l1ca_with_blocker",
+      "sample_rate_hz": 4092000.0,
+      "num_samples": 32768,
+      "signal_duration_s": 0.00801,
+      "wall_ms": 145.36,
+      "rtf": 18.153,
+      "native_backend": "cpp_native",
+      "n_slices": 16,
+      "n_observations": 16,
+      "n_active_tracks": 16,
+      "top_predicted_labels": {
+        "am-dsb": 16
+      },
+      "modalities": {
+        "ANALOG_NB": 16
+      },
+      "mean_confidence": 0.9862,
+      "mean_ood_score": 0.0,
+      "ood_fraction": 0.0
+    }
+  ]
+}

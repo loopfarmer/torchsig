@@ -2536,13 +2536,13 @@ def test_background_generator(color, expected_ratio):
     samples = next(dataset)
     assert samples.shape == (size,)
     assert samples.dtype == np.complex64
-    
+
     # estimate noise floor
     frames = np.lib.stride_tricks.sliding_window_view(samples, 256)[:: 64 * 16]
     spectra = np.fft.fft(frames * np.blackman(257)[:-1], axis=1)
     floor_db = 10 * np.log10(np.mean(np.abs(spectra) ** 2))
     assert floor_db == pytest.approx(-12.0, abs=0.01)
-    
+
     spectrum = np.abs(np.fft.fft(samples)) ** 2
     low = spectrum[size // 64 : size // 32].mean()
     high = spectrum[size // 8 : size // 4].mean()

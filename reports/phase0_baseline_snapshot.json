@@ -1,0 +1,157 @@
+{
+  "schema_version": "phase0_baseline_snapshot_v1",
+  "timestamp_utc": "2026-12-15T03:35:46.503212+00:00",
+  "platform": {
+    "system": "macOS-27.2.1-arm64-arm-64bit",
+    "machine": "arm64",
+    "python": "3.12.14"
+  },
+  "git": {
+    "branch": "feat/first-10-days-sessions-foundation",
+    "head_sha": "54c8f1a9422bd67b739d095d8f5be0166a9cce88",
+    "integration_base_sha": "54c8f1a9422bd67b739d095d8f5be0166a9cce88",
+    "recent_commits": [
+      "54c8f1a Merge branch 'feat/openset-configs-and-audio-am-fm' into integration/all-6-prs",
+      "4fd1e53 Honor each split\u2019s generator list during static dataset creation",
+      "54c0c6e Merge branch 'feat/sigmf-writer-annotations-background' into integration/all-6-prs",
+      "b5b9be9 Merge branch 'feat/phy-truth-and-cochannel-stems' into integration/all-6-prs",
+      "943165d Merge branch 'feat/persistent-transmitter-profile-emitter-fingerprint' into integration/all-6-prs",
+      "6a3725f Merge branch 'feat/openset-configs-and-audio-am-fm' into integration/all-6-prs",
+      "40f6ad2 Merge branch 'feat/modulated-fhss-builder' into integration/all-6-prs",
+      "caf4b3f Merge branch 'feat/gpu-batched-impairments-and-lean-extras' into integration/all-6-prs",
+      "221100b Use one versioned class vocabulary across open-set benchmark splits",
+      "217d0be Keep random augmentation masks on device and skip disabled transforms",
+      "e354a0f Restart round-robin transmitter assignment when reseeding the pool",
+      "d07aefe Validate FHSS channel occupancy before sampling a hop"
+    ]
+  },
+  "packages": {
+    "torchsig": "3.0.0.dev0",
+    "torch": "2.15.0",
+    "numpy": "2.5.5",
+    "scipy": "1.18.1",
+    "h5py": "3.16.0",
+    "numba": "0.67.0",
+    "soundfile": "0.14.0",
+    "pyyaml": "6.0.4",
+    "sigmf": null
+  },
+  "external_rt_env": {
+    "available": true,
+    "python": "sionna-python",
+    "versions": {
+      "sionna-rt": "2.2.1",
+      "mitsuba": "3.9.1",
+      "drjit": "1.5.0",
+      "trimesh": "5.2.5"
+    }
+  },
+  "interop_tools": {
+    "docker_daemon_running": false,
+    "interop_image_tag": "torchsig-interop:24.04",
+    "interop_image_present": false,
+    "host_tools": {
+      "docker": true,
+      "ffmpeg": false,
+      "sox": false,
+      "gnuradio-companion": false,
+      "grcc": false,
+      "redsea": false,
+      "tshark": false,
+      "dump1090": false,
+      "gnss-sdr": false,
+      "rtl_433": false,
+      "ais-catcher": false,
+      "ns3": false,
+      "piper": false,
+      "lms": true,
+      "ollama": false
+    },
+    "host_tool_paths": {
+      "docker": "docker",
+      "lms": "lms"
+    }
+  },
+  "legacy_benchmarks": {
+    "bpsk": {
+      "signal_generator": "bpsk",
+      "num_samples": 8,
+      "sample_rate_hz": 10000000.0,
+      "samples_per_item": 262144,
+      "iq_sha256": "50c2490e9b03cfce9073ec6176416c7c0400984c7f83ad5892bca9f607eab1d2",
+      "wall_seconds": 0.142561,
+      "iq_seconds": 0.2097152,
+      "iq_seconds_per_wall_second": 1.471,
+      "samples_per_second": 14710533.2,
+      "peak_python_mb": 24.772
+    },
+    "qpsk": {
+      "signal_generator": "qpsk",
+      "num_samples": 8,
+      "sample_rate_hz": 10000000.0,
+      "samples_per_item": 262144,
+      "iq_sha256": "d588befda728772d144b3f2aae7d20539c19fcafa7a22a6fa5d013519c5db612",
+      "wall_seconds": 0.133189,
+      "iq_seconds": 0.2097152,
+      "iq_seconds_per_wall_second": 1.575,
+      "samples_per_second": 15745679.7,
+      "peak_python_mb": 22.564
+    },
+    "am-dsb": {
+      "signal_generator": "am-dsb",
+      "num_samples": 8,
+      "sample_rate_hz": 10000000.0,
+      "samples_per_item": 262144,
+      "iq_sha256": "b9de7d7a456b3d6c1097cb4ae704dfd1362c6300eb3347901440941313f41a3c",
+      "wall_seconds": 0.194343,
+      "iq_seconds": 0.2097152,
+      "iq_seconds_per_wall_second": 1.079,
+      "samples_per_second": 10790976.0,
+      "peak_python_mb": 21.788
+    },
+    "fm": {
+      "signal_generator": "fm",
+      "num_samples": 8,
+      "sample_rate_hz": 10000000.0,
+      "samples_per_item": 262144,
+      "iq_sha256": "68b0cb492c2e475eb5305a8f4a16bd6a753088c842345d8056bc67ec61b73d19",
+      "wall_seconds": 0.189273,
+      "iq_seconds": 0.2097152,
+      "iq_seconds_per_wall_second": 1.108,
+      "samples_per_second": 11080047.6,
+      "peak_python_mb": 21.674
+    },
+    "ofdm-64": {
+      "signal_generator": "ofdm-64",
+      "num_samples": 8,
+      "sample_rate_hz": 10000000.0,
+      "samples_per_item": 262144,
+      "iq_sha256": "8ad24b506effa1d970e325bd0f72cb23c244d665d14cd2455163a47c70ddaa94",
+      "wall_seconds": 0.151822,
+      "iq_seconds": 0.2097152,
+      "iq_seconds_per_wall_second": 1.381,
+      "samples_per_second": 13813258.9,
+      "peak_python_mb": 20.754
+    },
+    "80211a": {
+      "signal_generator": "80211a",
+      "num_samples": 8,
+      "sample_rate_hz": 10000000.0,
+      "samples_per_item": 262144,
+      "iq_sha256": "4138a7e4c90446094fa55665c3b883c527d4052c82ae9771f92c1c0790863708",
+      "wall_seconds": 0.588533,
+      "iq_seconds": 0.2097152,
+      "iq_seconds_per_wall_second": 0.356,
+      "samples_per_second": 3563354.2,
+      "peak_python_mb": 19.668
+    }
+  },
+  "legacy_geo_benchmark": {
+    "num_items": 4,
+    "total_samples": 1048576,
+    "sample_rate_hz": 10000000.0,
+    "iq_sha256": "8693508963cf86c45ede1a66c6df7a749a597721a61bab596326d011e521ac63",
+    "wall_seconds": 0.065856,
+    "iq_seconds_per_wall_second": 1.592
+  }
+}
