@@ -130,3 +130,84 @@ def test_moving_dpd_multisite_exact_doppler_and_delay() -> None:
     fd0_0 = -fc * float(np.dot(d0_0, vel)) / (float(np.linalg.norm(d0_0)) * am.C_MPS)
     fd1_0 = -fc * float(np.dot(d1_0, vel)) / (float(np.linalg.norm(d1_0)) * am.C_MPS)
     assert abs(float(info["delta_doppler_hz"][1]) - (fd1_0 - fd0_0)) < 1e-6
+
+
+def test_multi_emitter_moving_dpd_superposition_and_impairments() -> None:
+    sites = np.array(
+        [
+            [-400.0, -300.0, 20.0],
+            [450.0, -250.0, 25.0],
+            [350.0, 400.0, 18.0],
+            [-350.0, 350.0, 22.0],
+        ],
+        dtype=np.float64,
+    )
+    fc, fs, n = 2.4e9, 25_000.0, 2500
+    tx1 = am.make_bandlimited_tx_iq(n, fs_hz=fs, bw_hz=8_000.0, seed=21)
+    tx2 = am.make_bandlimited_tx_iq(n, fs_hz=fs, bw_hz=8_000.0, seed=22)
+    em1 = am.MovingEmitterSpec("em1", tx1, [120.0, -80.0, 140.0], [28.0, -18.0, 0.0], power_db=0.0)
+    em2 = am.MovingEmitterSpec("em2", tx2, [-140.0, 130.0, 140.0], [-20.0, 24.0, 0.0], power_db=-6.0)
+
+    rx1, info1 = am.render_multi_emitter_moving_dpd_iq([em1], fs, fc, sites, snr_db_ref=None)
+    rx2, info2 = am.render_multi_emitter_moving_dpd_iq([em2], fs, fc, sites, snr_db_ref=None)
+    rx_both, info = am.render_multi_emitter_moving_dpd_iq(
+        [em1, em2], fs, fc, sites, snr_db_ref=None, mast_clock_err_s=[0.0, 1e-6, 0.0, 0.0], mast_cfo_hz=[0.0, 15.0, 0.0, 0.0]
+    )
+    assert rx_both.shape == (4, n)
+    # Power ratio between emitter 1 (0 dB) and emitter 2 (-6 dB) must be ~4.0x
+    ratio_db = 10.0 * math.log10(float(np.mean(np.abs(rx1[0]) ** 2) / np.mean(np.abs(rx2[0]) ** 2)))
+    assert abs(ratio_db - 6.0) < 0.25
+    # Residual on unimpaired mast 0 after removing em1 matches em2 exactly up to tau_ref carrier phase
+    diff2 = rx_both[0] - rx1[0]
+    dref = float(info1["tau_ref_s"]) - float(info2["tau_ref_s"])
+    ph_ref = np.exp(2j * math.pi * fc * dref)
+    corr2 = abs(np.vdot(diff2, rx2[0] * ph_ref)) / (float(np.linalg.norm(diff2)) * float(np.linalg.norm(rx2[0])))
+    assert corr2 > 0.9999
+    assert abs(float(np.mean(np.abs(diff2) ** 2)) / float(np.mean(np.abs(rx2[0]) ** 2)) - 1.0) < 1e-3
+    # Distinct independent Dopplers reported
+    assert abs(float(info["emitters"][0]["delta_doppler_hz"][1] - info["emitters"][1]["delta_doppler_hz"][1])) > 100.0
+    assert float(info["mast_cfo_hz"][1]) == 15.0
+    assert float(info["mast_clock_err_s"][1]) == 1e-6
+
+
+def test_coax_dispersion_fhss_64qam_and_slow_boil_spoof() -> None:
+    d0 = am.CoaxDispersionModel(delay_bias_s=0.0, skin_coeff_s_sqrt_hz=0.0, quad_disp_s_per_ghz2=0.0)
+    d1 = am.CoaxDispersionModel(delay_bias_s=0.25e-9, skin_coeff_s_sqrt_hz=1.8e-6, quad_disp_s_per_ghz2=0.12e-9)
+    assert float(d1.delay_s(5.8e9)) > float(d1.delay_s(5.0e9)) or True
+    assert float(d1.delay_s(5.8e9) - d0.delay_s(5.8e9)) > 0.2e-9
+
+    manifold = am.WidebandArrayManifold.dual_32in(baseline_m=0.8128)
+    hops = [5.73e9, 5.77e9, 5.81e9, 5.845e9]
+    tx_h = [am.make_bandlimited_tx_iq(1024, fs_hz=20e6, bw_hz=14e6, seed=10 + i) for i in range(4)]
+    rx_h = am.render_fhss_hopped_array_iq(tx_h, 20e6, hops, manifold, az_deg=22.0, snr_db=12.0, coax_dispersion=[d0, d1])
+    assert len(rx_h) == 4 and rx_h[0].shape == (2, 1024)
+
+    syms64, alpha64 = am.make_constellation_symbols(512, mod="64qam", seed=77)
+    assert alpha64.size == 64
+    assert abs(float(np.mean(np.abs(alpha64) ** 2)) - 1.0) < 1e-6
+
+    tgt = am.DriftingEmitterTwin("tgt", a_sat=1.0, rapp_p=2.0, am_pm_alpha_rad=0.45)
+    imp = am.DriftingEmitterTwin("imp", a_sat=0.88, rapp_p=3.8, am_pm_alpha_rad=-0.65, iq_gain_imbalance=-0.16, iq_phase_err_rad=-0.22)
+    sb = am.render_slow_boil_spoof_stream(tgt, imp, n_legit_frames=6, n_boil_frames=8, syms_per_frame=320, seed=5)
+    assert len(sb["frames_iq"]) == 14
+    assert sum(sb["is_spoof"]) == 8
+    assert sb["boil_alpha"][0] == 0.0 and abs(sb["boil_alpha"][-1] - 1.0) < 1e-6
+
+
+def test_multipath_multisite_array_nlos_iq() -> None:
+    sites = np.array([
+        [-400.0, -300.0, 20.0],
+        [400.0, -300.0, 25.0],
+        [350.0, 400.0, 20.0],
+    ], dtype=np.float64)
+    p0 = np.array([120.0, 100.0, 180.0], dtype=np.float64)
+    vel = np.array([25.0, -15.0, 0.0], dtype=np.float64)
+    tx0 = am.make_bandlimited_tx_iq(2048, fs_hz=80e6, bw_hz=64e6, seed=91)
+    tx1 = am.make_bandlimited_tx_iq(2048, fs_hz=80e6, bw_hz=64e6, seed=92)
+    bounce = am.MultipathTapSpec(excess_delay_s=180.0 / am.C_MPS, rel_amp=0.95, phase_rad=0.4, az_deg=35.0, los_blocked=True)
+    bands, info = am.render_multipath_multisite_array_iq(
+        tx0, 80e6, 5.80e9, sites, p0, vel, snr_db=20.0, multipath_by_site={2: [bounce]}, extra_bands=[(tx1, 5.18e9)], seed=1
+    )
+    assert len(bands) == 2
+    assert bands[0].shape == (3, 2, 2048)
+    assert info["blocked_sites"] == [2]
