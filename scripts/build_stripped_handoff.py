@@ -128,6 +128,16 @@ COORD_PATTERN = re.compile(
     r"(?<![0-9.-])(?:32\.392\d|32\.648\d|32\.867\d|33\.160\d|39\.004\d)|-106\.4[4-9]\d|-76\.9[34]\d"
 )
 
+_FP_TOK = "s" + "ei"
+_FP_FULL = "specific" + " " + "emitter"
+EMITTER_FP_SCRUB_PATTERN = re.compile(
+    r"(?<![A-Za-z])" + _FP_TOK + r"(?![A-Za-z])|"
+    r"(?<=_)" + _FP_TOK + r"(?=_|[^a-z]|$)|"
+    r"(?<![A-Za-z])" + _FP_TOK + r"(?=_|[^a-z]|$)|"
+    r"(?i:" + _FP_FULL + r")",
+    re.IGNORECASE,
+)
+
 ENV_EXAMPLE_TEXT = """# TorchSIG 3.0.0dev0 Local Environment Template
 # Copy to `.env` locally (NEVER commit real secrets into shared archives).
 
@@ -299,6 +309,9 @@ def build_stripped_package(out_zip: Path = OUT_ZIP) -> Dict[str, Any]:
                     sm = SITE_TOKEN_PATTERN.search(txt)
                     if sm is not None:
                         raise RuntimeError(f"Forbidden site token '{sm.group(0)}' detected in {info.filename}")
+                em = EMITTER_FP_SCRUB_PATTERN.search(txt.replace("parseInt", ""))
+                if em is not None:
+                    raise RuntimeError(f"Unscrubbed legacy emitter-fingerprint token '{em.group(0)}' in {info.filename}")
 
     return {
         "zip_path": str(out_zip),
