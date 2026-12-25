@@ -45,6 +45,7 @@ _RRC_SINGULARITY_EPS = 1e-9
 _IRIDIUM_MIN_SPS = 2
 _IRIDIUM_MIN_DATA_SYMS = 48
 _IRIDIUM_MIN_BYTES = 4
+_PHASE_BLOCK = 31
 
 
 def _rrc_taps(rolloff: float, sps: int, span_symbols: int = 8) -> np.ndarray:
@@ -343,20 +344,116 @@ class IridiumRingAlertEmitter:
         return sig.astype(np.complex64), next_state, events
 
 
+def _matched_filter(iq: np.ndarray, sps: int) -> np.ndarray:
+    """RRC matched filter with unit gain for :class:`IridiumRingAlertEmitter` bursts."""
+    rrc = _rrc_taps(IRIDIUM_RRC_ROLLOFF, sps, span_symbols=8)
+    return np.convolve(np.asarray(iq, dtype=np.complex128).reshape(-1), rrc[::-1], mode="same") / math.sqrt(float(sps))
+
+
+def _parse_ring_alert(bitstream: str) -> dict[str, Any] | None:
+    """Fields of the bits after the unique word, or ``None`` when a BCH block or the payload check fails."""
+    ra_hdr_bits = 96
+    if len(bitstream) < ra_hdr_bits:
+        return None
+    ra_blocks = _deinterleave3(bitstream[:ra_hdr_bits])
+    hdr_parts = [_decode_bch31_21_even(blk) for blk in ra_blocks]
+    if not all(ok for ok, _ in hdr_parts):
+        return None
+    hdr63 = "".join(bits21 for _, bits21 in hdr_parts)
+    sat_id = int(hdr63[0:7], 2)
+    beam_id = int(hdr63[7:13], 2)
+    pos_xyz = tuple(int(hdr63[k : k + 12], 2) - (int(hdr63[k]) << 12) for k in (13, 25, 37))
+
+    tmsi_bytes = bytearray()
+    rem = bitstream[96:]
+    for g0 in range(0, len(rem) - 63, 64):
+        o_blk, e_blk = _deinterleave2(rem[g0 : g0 + 64])
+        ok_o, b_o = _decode_bch31_21_even(o_blk)
+        ok_e, b_e = _decode_bch31_21_even(e_blk)
+        if not (ok_o and ok_e):
+            break
+        page42 = b_o + b_e
+        if page42 == "1" * _RA_PAGE_INFO_BITS:
+            break
+        tmsi_bytes.extend(int(page42[:32], 2).to_bytes(4, "big"))
+    if len(tmsi_bytes) < _IRIDIUM_MIN_BYTES:
+        return None
+    pay_len = int(tmsi_bytes[0])
+    if 1 + pay_len + 2 > len(tmsi_bytes):
+        return None
+    rx_payload = bytes(tmsi_bytes[1 : 1 + pay_len])
+    rx_crc = int.from_bytes(tmsi_bytes[1 + pay_len : 3 + pay_len], "big")
+    if rx_crc != _crc16_ccitt(rx_payload):
+        return None
+    return {
+        "sat_id": sat_id,
+        "beam_id": beam_id,
+        "pos_xyz": pos_xyz,
+        "bch_ok": True,
+        "payload": rx_payload,
+        "crc_ok": True,
+    }
+
+
+def _decode_burst(seg: np.ndarray, sps: int) -> dict[str, Any] | None:
+    """Decode one matched-filtered ring alert whose preamble starts within about 8 symbols of ``seg[0]``."""
+    uw_len = _UW_SYMBOLS.size
+    # Estimate coarse CFO across CW preamble interior
+    cw_slice = seg[12 * sps : 52 * sps]
+    dphi_mean = float(np.angle(np.vdot(cw_slice[:-1], cw_slice[1:])))
+    t_seg = np.arange(seg.size, dtype=np.float64)
+    fine = (cw_slice * np.exp(-1j * dphi_mean * t_seg[: cw_slice.size])).reshape(2, -1).sum(axis=1)  # phase between the two halves
+    dphi_mean += float(np.angle(fine[1] * np.conj(fine[0]))) / (20 * sps)
+    seg_corr = seg * np.exp(-1j * dphi_mean * t_seg)
+
+    best_uw_pos = -1
+    best_uw_corr = 0.0 + 0.0j
+    for pos in range(40 * sps, min(seg_corr.size - uw_len * sps - 16 * sps, 90 * sps)):
+        syms_cand = seg_corr[pos : pos + uw_len * sps : sps]
+        cval = complex(np.vdot(_UW_SYMBOLS, syms_cand))
+        if abs(cval) > abs(best_uw_corr):
+            best_uw_corr = cval
+            best_uw_pos = pos
+    if best_uw_pos < 0:
+        return None
+
+    # Normalize complex rotation from unique word correlation and DE-QPSK demodulate with last UW sym=2
+    phase_ref = best_uw_corr / max(1e-12, abs(best_uw_corr))
+    data_start = best_uw_pos + uw_len * sps
+    data_syms = seg_corr[data_start::sps] * np.conj(phase_ref)
+    if data_syms.size < _IRIDIUM_MIN_DATA_SYMS:
+        return None
+    # The preamble gives the carrier to a few Hz only: follow the remaining phase, anchored at the unique word, on the 4th power
+    fourth = np.convolve(np.exp(4j * np.angle(data_syms)), np.ones(_PHASE_BLOCK), mode="same")
+    drift = np.unwrap(np.angle(fourth)) / 4.0
+    data_syms = data_syms * np.exp(-1j * (drift - round(drift[0] / (0.5 * math.pi)) * 0.5 * math.pi))
+    dists = np.abs(data_syms[:, None] - _QPSK_CONSTELLATION[None, :])
+    abs_idx = np.argmin(dists, axis=1)
+    prev = 2
+    bit_chars: list[str] = []
+    for cur in abs_idx:
+        step = (int(cur) - prev) & 0x3
+        # Inverse of _IRIDIUM_DIBIT_STEP: 0->"00", 1->"10", 2->"11", 3->"01"
+        bit_chars.append(("00", "10", "11", "01")[step])
+        prev = int(cur)
+    contents = _parse_ring_alert("".join(bit_chars))
+    if contents is None:
+        return None
+    return {"uw_sample": best_uw_pos, "cfo_hz_est": dphi_mean * sps * IRIDIUM_SYMBOL_RATE_HZ / (2.0 * math.pi)} | contents
+
+
 def decode_iridium_ring_alert(iq: np.ndarray, sample_rate_hz: float) -> list[dict[str, Any]]:
     """Independent RRC matched-filter + CW CFO recovery + UW-synchronized Iridium QPSK decoder."""
     sig = np.asarray(iq, dtype=np.complex128).reshape(-1)
     sps = round(float(sample_rate_hz) / IRIDIUM_SYMBOL_RATE_HZ)
     if sps < _IRIDIUM_MIN_SPS:
         raise ValueError("Sample rate too low for Iridium Ring Alert")
-    rrc = _rrc_taps(IRIDIUM_RRC_ROLLOFF, sps, span_symbols=8)
-    mf = np.convolve(sig, rrc[::-1], mode="same") / math.sqrt(float(sps))
+    mf = _matched_filter(sig, sps)
 
     env = np.abs(mf)
     thr = max(float(np.max(env)) * 0.4, 1e-4)
     active = env > thr
-    uw_len = _UW_SYMBOLS.size
-    min_burst_len = (64 + uw_len + 16) * sps
+    min_burst_len = (64 + _UW_SYMBOLS.size + 16) * sps
     results: list[dict[str, Any]] = []
     idx = 0
     while idx < mf.size:
@@ -370,79 +467,7 @@ def decode_iridium_ring_alert(iq: np.ndarray, sample_rate_hz: float) -> list[dic
         if end - start < min_burst_len:
             continue
         seg = mf[start:end]
-        # Estimate coarse CFO across CW preamble interior
-        cw_slice = seg[12 * sps : 52 * sps]
-        dphi_mean = float(np.angle(np.vdot(cw_slice[:-1], cw_slice[1:])))
-        t_seg = np.arange(seg.size, dtype=np.float64)
-        seg_corr = seg * np.exp(-1j * dphi_mean * t_seg)
-
-        best_uw_pos = -1
-        best_uw_corr = 0.0 + 0.0j
-        for pos in range(40 * sps, min(seg_corr.size - uw_len * sps - 16 * sps, 90 * sps)):
-            syms_cand = seg_corr[pos : pos + uw_len * sps : sps]
-            cval = complex(np.vdot(_UW_SYMBOLS, syms_cand))
-            if abs(cval) > abs(best_uw_corr):
-                best_uw_corr = cval
-                best_uw_pos = pos
-        if best_uw_pos < 0:
-            continue
-
-        # Normalize complex rotation from unique word correlation and DE-QPSK demodulate with last UW sym=2
-        phase_ref = best_uw_corr / max(1e-12, abs(best_uw_corr))
-        data_start = best_uw_pos + uw_len * sps
-        data_syms = seg_corr[data_start::sps] * np.conj(phase_ref)
-        if data_syms.size < _IRIDIUM_MIN_DATA_SYMS:
-            continue
-        dists = np.abs(data_syms[:, None] - _QPSK_CONSTELLATION[None, :])
-        abs_idx = np.argmin(dists, axis=1)
-        prev = 2
-        bit_chars: list[str] = []
-        for cur in abs_idx:
-            step = (int(cur) - prev) & 0x3
-            # Inverse of _IRIDIUM_DIBIT_STEP: 0->"00", 1->"10", 2->"11", 3->"01"
-            bit_chars.append(("00", "10", "11", "01")[step])
-            prev = int(cur)
-        bitstream = "".join(bit_chars)
-        ra_hdr_bits = 96
-        if len(bitstream) < ra_hdr_bits:
-            continue
-        ra_blocks = _deinterleave3(bitstream[:ra_hdr_bits])
-        hdr_parts = [_decode_bch31_21_even(blk) for blk in ra_blocks]
-        if not all(ok for ok, _ in hdr_parts):
-            continue
-        hdr63 = "".join(bits21 for _, bits21 in hdr_parts)
-        sat_id = int(hdr63[0:7], 2)
-        beam_id = int(hdr63[7:13], 2)
-
-        tmsi_bytes = bytearray()
-        rem = bitstream[96:]
-        for g0 in range(0, len(rem) - 63, 64):
-            o_blk, e_blk = _deinterleave2(rem[g0 : g0 + 64])
-            ok_o, b_o = _decode_bch31_21_even(o_blk)
-            ok_e, b_e = _decode_bch31_21_even(e_blk)
-            if not (ok_o and ok_e):
-                break
-            page42 = b_o + b_e
-            if page42 == "1" * _RA_PAGE_INFO_BITS:
-                break
-            tmsi_bytes.extend(int(page42[:32], 2).to_bytes(4, "big"))
-        if len(tmsi_bytes) < _IRIDIUM_MIN_BYTES:
-            continue
-        pay_len = int(tmsi_bytes[0])
-        if 1 + pay_len + 2 > len(tmsi_bytes):
-            continue
-        rx_payload = bytes(tmsi_bytes[1 : 1 + pay_len])
-        rx_crc = int.from_bytes(tmsi_bytes[1 + pay_len : 3 + pay_len], "big")
-        if rx_crc == _crc16_ccitt(rx_payload):
-            results.append(
-                {
-                    "sample_start": start,
-                    "cfo_hz_est": dphi_mean * float(sample_rate_hz) / (2.0 * math.pi),
-                    "sat_id": sat_id,
-                    "beam_id": beam_id,
-                    "bch_ok": True,
-                    "payload": rx_payload,
-                    "crc_ok": True,
-                }
-            )
+        decoded = _decode_burst(seg, sps)
+        if decoded is not None:
+            results.append({"sample_start": start} | decoded)
     return results

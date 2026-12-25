@@ -13,12 +13,13 @@ if TYPE_CHECKING:
     from . import functional as functional
     from . import gpu_functional as gpu_functional
     from . import gpu_transforms as gpu_transforms
+    from . import hardware_twin as hardware_twin
     from . import impairments as impairments
     from . import metadata_transforms as metadata_transforms
     from . import transforms as transforms
     from . import transmitter_profile as transmitter_profile
 
-__all__ = ["base_transforms", "functional", "gpu_functional", "gpu_transforms", "impairments", "metadata_transforms", "transforms", "transmitter_profile"]
+__all__ = ["base_transforms", "functional", "gpu_functional", "gpu_transforms", "hardware_twin", "impairments", "metadata_transforms", "transforms", "transmitter_profile"]
 _EXPORTS = {name: (f"{__name__}.{name}", None) for name in __all__}
 
 

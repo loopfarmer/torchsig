@@ -16,9 +16,10 @@ if TYPE_CHECKING:
     from . import signals as signals
     from . import transforms as transforms
     from . import utils as utils
+    from . import world as world
 
 __version__ = "3.0.0.dev0"
-__all__ = ["__version__", "content", "datasets", "geo", "protocols", "receivers", "sessions", "signals", "transforms", "utils"]
+__all__ = ["__version__", "content", "datasets", "geo", "protocols", "receivers", "sessions", "signals", "transforms", "utils", "world"]
 _EXPORTS = {name: (f"{__name__}.{name}", None) for name in __all__ if name != "__version__"}
 
 
