@@ -186,8 +186,6 @@ class OrbitalNTNChannelProvider:
 
         # Curved-Earth orbital position & slant range -> single orbital FSPL & propagation delay
         p_sat = self.link.sat_enu_at(float(epoch_s))
-        d_orb = max(1_000.0, float(np.linalg.norm(p_sat)))
-        amp_orb = lam / (4.0 * math.pi * max(1.0, d_orb))
 
         for r_i, rx in enumerate(receivers):
             p_rx = np.asarray(rx.position_enu_m, dtype=np.float64)
@@ -215,10 +213,10 @@ class OrbitalNTNChannelProvider:
                     excess_delay = max(0.0, loc_delay - ref_delay)
                     excess_rel_gain = loc_coeff / ref_gain
                     tau_total = tau_link + excess_delay
-                    # Apply single orbital FSPL times local excess amplitude ratio; carrier phase strictly -2*pi*f_c*tau_link
-                    orb_phase = -two_pi_fc * tau_link
+                    # Orbital FSPL and carrier phase, times the local path relative to the local LOS in amplitude and phase
+                    phase = two_pi_fc * (ref_delay - tau_link)
                     delays[r_i, 0, t_i, 0, p_i] = tau_total
-                    coeffs[r_i, 0, t_i, 0, p_i] = amp_orb * excess_rel_gain * np.exp(1j * orb_phase)
+                    coeffs[r_i, 0, t_i, 0, p_i] = amp_link * excess_rel_gain * np.exp(1j * phase)
                     valid[r_i, 0, t_i, 0, p_i] = True
 
         return PathTable(
@@ -232,4 +230,5 @@ class OrbitalNTNChannelProvider:
             interactions=interactions if local_tbl is None else local_tbl.interactions,
             backend="orbital_ntn" if local_tbl is None else f"orbital_ntn+{local_tbl.backend}",
             cache_digest=f"{scene.digest[:16]}_{round(self.link.altitude_m)}_{round(self.link.elevation_deg * 10)}_{epoch_s:.6f}",
+            path_ids=np.where(valid, 0, -1).astype(np.int64) if local_tbl is None else local_tbl.path_ids,
         )

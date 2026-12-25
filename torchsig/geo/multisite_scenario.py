@@ -1,5 +1,6 @@
 """Multi-site raytraced TDOA/FDOA scenario generator with exact ground-truth ledger."""
 
+# ruff: noqa: PLR2004 - waveform defaults and numerical guards are explained where they are used
 from __future__ import annotations
 
 import math
@@ -36,6 +37,9 @@ __all__ = [
     "render_multisite_tdoa_scenario",
 ]
 
+# Rendered beyond the capture to feed the latencies of the channel (31 samples) and clock (at most 63) filters
+_PIPELINE_MARGIN_SAMPLES = 128
+
 WaveformKind = Literal[
     "ofdm",
     "chirp_css",
@@ -63,7 +67,11 @@ WaveformKind = Literal[
 
 @dataclass(frozen=True)
 class SiteClockSpec:
-    """Per-site clock sync, LO offset/drift, and front-end hardware parameters."""
+    """Per-site clock sync, LO offset/drift, and front-end hardware parameters.
+
+    ``adc_clip_bits > 0`` overrides ``adc_bits``. ``inter_channel_drift_ps_per_s`` only has meaning between
+    two channels, so a non-zero value is rejected here: use :func:`render_dual_channel_cvtt_scenario`.
+    """
 
     clock_offset_s: float = 0.0
     clock_drift_ppb: float = 0.0
@@ -76,12 +84,17 @@ class SiteClockSpec:
     adc_full_scale_dbm: float = 0.0
     adc_bits: int = 12
     agc_enabled: bool = True
-    allan_dev_1s: float = 0.0
+    allan_dev_1s: float = 0.0  # Allan deviation at 1 s of random-walk FM
     phase_noise_rad_rms: float = 0.0
     inter_channel_drift_ps_per_s: float = 0.0
     adc_clip_bits: int = 0
     limiter_config: Any = None
     oob_bursts: tuple[Any, ...] = ()
+
+    def __post_init__(self) -> None:
+        """Reject settings that this single-channel spec cannot honour."""
+        if self.inter_channel_drift_ps_per_s != 0.0:
+            raise ValueError("SiteClockSpec has one channel; set inter_channel_drift_ps_per_s on LocalOscillatorSpec instead")
 
 
 @dataclass(frozen=True)
@@ -179,12 +192,17 @@ class LocalOscillatorSpec:
     adc_full_scale_dbm: float = 0.0
     adc_bits: int = 12
     agc_enabled: bool = True
-    allan_dev_1s: float = 0.0
+    allan_dev_1s: float = 0.0  # Allan deviation at 1 s of random-walk FM
     phase_noise_rad_rms: float = 0.0
     inter_channel_drift_ps_per_s: float = 0.0
     adc_clip_bits: int = 0
     limiter_config: Any = None
     oob_bursts: tuple[Any, ...] = ()
+
+    def __post_init__(self) -> None:
+        """Reject bit depths that neither channel's quantizer supports."""
+        if self.adc_clip_bits != 0 and self.adc_clip_bits < 2:
+            raise ValueError("adc_clip_bits must be 0 (off) or >= 2")
 
 
 @dataclass(frozen=True)
@@ -215,7 +233,7 @@ class MultiSiteScenarioResult:
 
 
 def _rrc_taps(sps: float, beta: float = 0.35, span_syms: int = 8) -> np.ndarray:
-    n_taps = max(5, int(round(span_syms * sps)) | 1)
+    n_taps = max(5, round(span_syms * sps) | 1)
     t = (np.arange(n_taps, dtype=np.float64) - 0.5 * (n_taps - 1)) / float(sps)
     h = np.zeros_like(t)
     for i, tv in enumerate(t):
@@ -249,6 +267,45 @@ def modes_crc24(bits88: np.ndarray) -> np.ndarray:
     return np.array([(reg >> (23 - k)) & 1 for k in range(24)], dtype=np.uint8)
 
 
+_TX_HW_KEYS = frozenset({
+    "filt_skew", "pa_sat_gain", "ampm_rad", "iq_gain_imb", "iq_quad_rad", "dc_re", "dc_im", "pn_std_rad", "ramp_rise", "ramp_fall",
+})
+
+
+def _check_tx_hw_keys(hw: dict[str, float]) -> None:
+    """Reject misspelt or unsupported impairment names instead of silently ignoring them."""
+    unknown = sorted(set(hw) - _TX_HW_KEYS)
+    if unknown:
+        raise ValueError(f"Unknown tx_hw_impairments {unknown}; supported: {sorted(_TX_HW_KEYS)}")
+
+
+def _apply_tx_hw_per_burst(
+    wav: np.ndarray,
+    hw: dict[str, float],
+    rng: np.random.Generator,
+    windows: Sequence[tuple[int, int]],
+    *,
+    bw_frac: float,
+) -> np.ndarray:
+    """Impair each on-air sample window ``[a, b)`` at constant power; ramps apply only to real burst edges.
+
+    A window touching the array boundary is a transmission already (or still) in progress, so it gets no ramp there.
+    """
+    out = np.zeros(wav.size, dtype=np.complex128)
+    for a, b in windows:
+        seg = np.asarray(wav[a:b], dtype=np.complex128)
+        rms = float(np.sqrt(np.mean(np.abs(seg) ** 2))) if seg.size else 0.0
+        if rms <= 0.0:
+            continue
+        hw_seg = dict(hw)
+        if a <= 0:
+            hw_seg["ramp_rise"] = 0
+        if b >= wav.size:
+            hw_seg["ramp_fall"] = 0
+        out[a:b] = apply_tx_hw_impairments(seg, hw_seg, rng, bw_frac=bw_frac) * rms
+    return out
+
+
 def apply_tx_hw_impairments(
     iq: np.ndarray,
     hw: dict[str, float],
@@ -257,6 +314,7 @@ def apply_tx_hw_impairments(
     bw_frac: float = 1.0,
 ) -> np.ndarray:
     """Apply fixed per-transmitter RF-DNA hardware impairments while preserving unit RMS."""
+    _check_tx_hw_keys(hw or {})
     z = np.asarray(iq, dtype=np.complex128).ravel()
     n = z.size
     if n == 0 or not hw:
@@ -332,7 +390,7 @@ def _adsb_cpr_nl(lat_deg: float) -> int:
         return 1
     if ratio >= 1.0:
         return 59
-    return max(1, int(math.floor(2.0 * math.pi / math.acos(ratio))))
+    return max(1, math.floor(2.0 * math.pi / math.acos(ratio)))
 
 
 def encode_adsb_cpr_me_bits(
@@ -346,18 +404,19 @@ def encode_adsb_cpr_me_bits(
     """Encode 56-bit DF17 airborne position ME field (RTCA DO-260B, Q=1 25-ft alt, 17-bit CPR)."""
     odd = int(cpr_odd) & 1
     alt_ft = float(alt_m) / 0.3048
-    n_alt = max(0, min(2047, int(round((alt_ft + 1000.0) / 25.0))))
+    n_alt = max(0, min(2047, round((alt_ft + 1000.0) / 25.0)))
     alt_hi = (n_alt >> 4) & 0x7F
     alt_lo = n_alt & 0x0F
     alt_12 = [(alt_hi >> (6 - k)) & 1 for k in range(7)] + [1] + [(alt_lo >> (3 - k)) & 1 for k in range(4)]
 
     dlat = 360.0 / (60.0 - float(odd))
-    yz = int(math.floor(131072.0 * (((float(lat_deg) % dlat) + dlat) % dlat) / dlat + 0.5)) & 0x1FFFF
+    yz = math.floor(131072.0 * (((float(lat_deg) % dlat) + dlat) % dlat) / dlat + 0.5) & 0x1FFFF
 
-    nl = _adsb_cpr_nl(lat_deg)
+    # The receiver takes the zone count at the latitude it decodes, so the encoder must do the same
+    nl = _adsb_cpr_nl(dlat * (math.floor(float(lat_deg) / dlat) + math.floor(131072.0 * ((float(lat_deg) % dlat) / dlat) + 0.5) / 131072.0))
     ni = max(nl - odd, 1)
     dlon = 360.0 / float(ni)
-    xz = int(math.floor(131072.0 * (((float(lon_deg) % dlon) + dlon) % dlon) / dlon + 0.5)) & 0x1FFFF
+    xz = math.floor(131072.0 * (((float(lon_deg) % dlon) + dlon) % dlon) / dlon + 0.5) & 0x1FFFF
 
     tc_b = [(int(tc) >> (4 - k)) & 1 for k in range(5)]
     ss_b = [0, 0]
@@ -402,35 +461,20 @@ def generate_adsb_1090es_packet(
     bits88 = np.array(df_b + ca_b + ic_b + me_b, dtype=np.uint8)
     bits112 = np.concatenate([bits88, modes_crc24(bits88)])
 
-    n_pkt = max(240, int(round(120e-6 * float(fs_hz))))
+    n_pkt = max(240, round(120e-6 * float(fs_hz)))
     pkt = np.zeros(n_pkt, dtype=np.complex128)
-    half_n = max(1, int(round(0.5e-6 * float(fs_hz))))
+    half_n = max(1, round(0.5e-6 * float(fs_hz)))
     for us in (0.0, 1.0, 3.5, 4.5):
-        s0 = int(round(us * 1e-6 * float(fs_hz)))
+        s0 = round(us * 1e-6 * float(fs_hz))
         pkt[s0 : min(n_pkt, s0 + half_n)] = 1.0 + 0.0j
     for k, bit in enumerate(bits112):
-        s0 = int(round((8.0 + float(k)) * 1e-6 * float(fs_hz)))
+        s0 = round((8.0 + float(k)) * 1e-6 * float(fs_hz))
         if int(bit) == 1:
             pkt[s0 : min(n_pkt, s0 + half_n)] = 1.0 + 0.0j
         else:
-            s1 = int(round((8.5 + float(k)) * 1e-6 * float(fs_hz)))
+            s1 = round((8.5 + float(k)) * 1e-6 * float(fs_hz))
             pkt[s1 : min(n_pkt, s1 + half_n)] = 1.0 + 0.0j
     return pkt, bits112
-
-
-def _lfsr_prn_bipolar(length: int, taps: tuple[int, ...], seed_state: int) -> np.ndarray:
-    """Generate deterministic maximal-length +/-1 PRN sequence."""
-    n_reg = max(taps)
-    mask = (1 << n_reg) - 1
-    state = max(1, int(seed_state) & mask)
-    out = np.empty(length, dtype=np.float64)
-    for i in range(length):
-        out[i] = 1.0 if (state & 1) else -1.0
-        fb = 0
-        for tp in taps:
-            fb ^= (state >> (tp - 1)) & 1
-        state = ((state >> 1) | (fb << (n_reg - 1))) & mask
-    return out
 
 
 def generate_gnss_l5_template(
@@ -440,16 +484,16 @@ def generate_gnss_l5_template(
     prn_id: int = 1,
     chip_rate_hz: float | None = None,
 ) -> tuple[np.ndarray, float]:
-    """Generate deterministic GPS L5 I5+jQ5 BPSK(10) code template (default 10.23 Mcps if Nyquist allows)."""
+    """Generate GPS L5 I5+jQ5 BPSK(10) primary codes (default 10.23 Mcps if Nyquist allows), without secondary codes.
+
+    The codes come from :func:`torchsig.geo.gnss_constellation.generate_gnss_l5_waveform`: Gold-type sequences with the
+    correlation properties of L5, not the code phases that IS-GPS-705 assigns to each satellite.
+    """
+    from torchsig.geo.gnss_constellation import generate_gnss_l5_waveform  # noqa: PLC0415 - that module imports this one
+
     fs = float(fs_hz)
     rc = float(chip_rate_hz) if chip_rate_hz is not None else (10.23e6 if fs >= 22.0e6 else 0.42 * fs)
-    code_len = 10230
-    prn_i = _lfsr_prn_bipolar(code_len, (13, 12, 10, 9), 0x1A5B + int(prn_id) * 17)
-    prn_q = _lfsr_prn_bipolar(code_len, (13, 11, 8, 5), 0x13C7 + int(prn_id) * 31)
-    # 1 ms code epoch sampling via exact chip phase accumulator
-    chip_idx = np.floor(np.arange(n_samples, dtype=np.float64) * (rc / fs)).astype(np.int64) % code_len
-    sig = (prn_i[chip_idx] + 1j * prn_q[chip_idx]) / math.sqrt(2.0)
-    return sig.astype(np.complex128), rc
+    return generate_gnss_l5_waveform(n_samples, fs, prn_id=prn_id, chip_rate_hz=rc, include_secondary_code=False)
 
 
 def generate_gnss_e5_altboc_template(
@@ -463,37 +507,14 @@ def generate_gnss_e5_altboc_template(
 
     True E5 parameters: ``f_chip = 10.23 Mcps``, ``f_sub = 15.345 MHz`` (exact 1.5x ratio),
     automatically used whenever ``fs_hz >= 61.44 MS/s`` (scaled proportionally if lower).
-    Uses exact constant-envelope 4-component AltBOC subcarrier decomposition (zero envelope
-    ripple, dual +/- f_sub lobes producing >3x narrower autocorrelation mainlobe than BPSK(10)).
+    The primary codes and the constant-envelope subcarrier come from
+    :func:`torchsig.geo.gnss_constellation.generate_gnss_e5_altboc_waveform`, without secondary codes.
     """
+    from torchsig.geo.gnss_constellation import generate_gnss_e5_altboc_waveform  # noqa: PLC0415 - that module imports this one
+
     fs = float(fs_hz)
     rc = float(chip_rate_hz) if chip_rate_hz is not None else (10.23e6 if fs >= 60.0e6 else 0.20 * fs)
-    f_sub = 1.5 * rc  # Exact AltBOC(15, 10) ratio: 15.345 / 10.23 = 1.5
-    code_len = 10230
-    e5a_i = _lfsr_prn_bipolar(code_len, (14, 11, 6, 1), 0x2415 + int(prn_id) * 19)
-    e5a_q = _lfsr_prn_bipolar(code_len, (14, 12, 7, 2), 0x19B3 + int(prn_id) * 23)
-    e5b_i = _lfsr_prn_bipolar(code_len, (14, 10, 5, 1), 0x3107 + int(prn_id) * 29)
-    e5b_q = _lfsr_prn_bipolar(code_len, (14, 13, 9, 4), 0x0E7D + int(prn_id) * 37)
-
-    t = np.arange(n_samples, dtype=np.float64) / fs
-    c_idx = np.floor(t * rc).astype(np.int64) % code_len
-    # 8-state AltBOC subcarrier phase (exact constant-envelope formulation)
-    # Single-sideband lower (E5a) & upper (E5b) complex subcarriers
-    sc_s = np.sign(np.sin(2.0 * math.pi * f_sub * t))
-    sc_c = np.sign(np.cos(2.0 * math.pi * f_sub * t))
-    sc_s = np.where(sc_s == 0.0, 1.0, sc_s)
-    sc_c = np.where(sc_c == 0.0, 1.0, sc_c)
-    # Product terms ensure constant envelope across all 16 combinations of (E5aI, E5aQ, E5bI, E5bQ)
-    ea = e5a_i[c_idx] + 1j * e5a_q[c_idx]
-    eb = e5b_i[c_idx] + 1j * e5b_q[c_idx]
-    # Exact Galileo ICD AltBOC(15, 10) complex baseband mapped to unit circle (constant envelope)
-    sc_a = sc_c - 1j * sc_s  # shifts E5a to -f_sub
-    sc_b = sc_c + 1j * sc_s  # shifts E5b to +f_sub
-    linear = ea * sc_a + eb * sc_b
-    # Constant-envelope cross-product projection onto 8-PSK circle
-    ph = np.angle(linear + 1e-12)
-    sig = np.exp(1j * ph)
-    return sig.astype(np.complex128), rc, f_sub
+    return generate_gnss_e5_altboc_waveform(n_samples, fs, prn_id=prn_id, chip_rate_hz=rc, include_secondary_code=False)
 
 
 def _generate_waveform(
@@ -513,7 +534,7 @@ def _generate_waveform(
         nfft = int(p.get("nfft", 256))
         cp_len = int(p.get("cp_len", nfft // 4))
         sym_len = nfft + cp_len
-        n_active = max(8, min(nfft - 4, int(round(nfft * bw / fs_hz))))
+        n_active = max(8, min(nfft - 4, round(nfft * bw / fs_hz)))
         half_a = n_active // 2
         order = int(p.get("mod_order", 4))
         n_syms = max(1, math.ceil(n_samples / sym_len))
@@ -537,14 +558,13 @@ def _generate_waveform(
 
     elif kind in ("chirp_css", "lfm_chirp"):
         t_sym = float(p.get("symbol_duration_s", max(256.0 / fs_hz, 0.0005)))
-        sym_n = max(32, int(round(t_sym * fs_hz)))
+        sym_n = max(32, round(t_sym * fs_hz))
         n_syms = max(1, math.ceil(n_samples / sym_n))
         slope_sign = -1.0 if bool(p.get("downchirp", False)) else 1.0
         t_loc = np.arange(sym_n, dtype=np.float64) / fs_hz
-        mu = slope_sign * bw / max(sym_n / fs_hz, 1e-9)
         if kind == "lfm_chirp":
             duty = float(p.get("duty", 0.7))
-            pulse_n = max(16, int(round(duty * sym_n)))
+            pulse_n = max(16, round(duty * sym_n))
             tp = np.arange(pulse_n, dtype=np.float64) / fs_hz
             mu_p = slope_sign * bw / max(pulse_n / fs_hz, 1e-9)
             pulse = np.exp(1j * 2.0 * math.pi * (-0.5 * slope_sign * bw * tp + 0.5 * mu_p * tp * tp))
@@ -609,7 +629,7 @@ def _generate_waveform(
             wav = np.exp(1j * 2.0 * math.pi * dev_hz * t)
         else:
             baud = float(p.get("baud_hz", max(100.0, 0.25 * bw)))
-            sps_f = max(4, int(round(fs_hz / baud)))
+            sps_f = max(4, round(fs_hz / baud))
             n_s = max(1, math.ceil(n_samples / sps_f))
             syms = rng.choice([-1.0, 1.0], size=n_s)
             freq_v = np.repeat(syms, sps_f)[:n_samples] * (0.35 * bw)
@@ -632,7 +652,7 @@ def _generate_waveform(
         nfft = int(p.get("nfft", 256))
         cp_len = int(p.get("cp_len", nfft // 4))
         sym_len = nfft + cp_len
-        n_active = max(12, min(nfft - 4, int(round(nfft * bw / fs_hz))))
+        n_active = max(12, min(nfft - 4, round(nfft * bw / fs_hz)))
         half_a = n_active // 2
         n_syms = max(1, math.ceil(n_samples / sym_len))
         out = np.zeros(n_syms * sym_len, dtype=np.complex128)
@@ -658,12 +678,12 @@ def _generate_waveform(
         m_ary = 1 << sf
         bw_l = min(bw, 0.45 * fs_hz)
         t_sym = float(p.get("symbol_duration_s", max(float(m_ary) / max(bw_l, 1e3), 256.0 / fs_hz)))
-        sym_n = max(64, int(round(t_sym * fs_hz)))
+        sym_n = max(64, round(t_sym * fs_hz))
         t_l = np.arange(sym_n, dtype=np.float64) / fs_hz
         up = np.exp(1j * 2.0 * math.pi * (-0.5 * bw_l * t_l + 0.5 * (bw_l / max(sym_n / fs_hz, 1e-9)) * t_l * t_l))
         dn = np.conj(up)
         n_pre = int(p.get("n_preamble", 4))
-        sfd_len = int(round(2.25 * sym_n))
+        sfd_len = round(2.25 * sym_n)
         sfd_rep = np.tile(dn, 3)[:sfd_len]
         chunks = [up] * n_pre + [sfd_rep]
         cur = sum(c.size for c in chunks)
@@ -688,7 +708,7 @@ def _generate_waveform(
         hop_freqs = freqs_cand[:n_hops]
         out = np.zeros(n_samples, dtype=np.complex128)
         schedule: list[dict[str, float]] = []
-        sps_h = max(4, int(round(fs_hz / max(hop_bw_hz * 0.6, 1e3))))
+        sps_h = max(4, round(fs_hz / max(hop_bw_hz * 0.6, 1e3)))
         g_t = np.linspace(-2.0, 2.0, max(5, 2 * sps_h + 1))
         g_ker = np.exp(-0.5 * (g_t * 1.8) ** 2)
         g_ker /= max(1e-12, float(np.sum(g_ker)))
@@ -720,7 +740,7 @@ def _generate_waveform(
         line_phase = (t * 15_734.0) % 1.0
         sync = np.where(line_phase < 0.08, -1.0, 0.2 + 0.5 * np.sin(2.0 * math.pi * 4_500.0 * t))
         video_n = rng.standard_normal(n_samples)
-        ker = np.hanning(max(5, int(round(fs_hz / max(0.35 * bw, 1e3)))))
+        ker = np.hanning(max(5, round(fs_hz / max(0.35 * bw, 1e3))))
         ker /= max(1e-12, float(np.sum(ker)))
         video = np.convolve(video_n, ker, mode="same")
         base_m = sync + 0.6 * video / max(1e-9, float(np.std(video)))
@@ -734,7 +754,7 @@ def _generate_waveform(
         pkt, bits112 = generate_adsb_1090es_packet(fs_hz, icao=icao, tc=tc, payload_seed=int(p.get("payload_seed", 42)))
         tx_bits = bits112
         out = np.zeros(n_samples, dtype=np.complex128)
-        s0 = max(0, min(max(0, n_samples - pkt.size), int(round(offset_s * fs_hz))))
+        s0 = max(0, min(max(0, n_samples - pkt.size), round(offset_s * fs_hz)))
         take = min(pkt.size, n_samples - s0)
         out[s0 : s0 + take] = pkt[:take]
         wav = out
@@ -754,11 +774,11 @@ def _generate_waveform(
 
     elif kind == "torchsig_class":
         cls_name = str(p["class_name"])
-        from torchsig.datasets.datasets import TorchSigIterableDataset
-        from torchsig.utils.defaults import TorchSigDefaults
+        from torchsig.datasets.datasets import TorchSigIterableDataset  # noqa: PLC0415 - loads torch, needed by this kind only
+        from torchsig.utils.defaults import TorchSigDefaults  # noqa: PLC0415 - as above
 
         gen_fs = float(p.get("gen_sample_rate_hz", max(fs_hz, 4_000_000.0 if cls_name in ("lora", "80211a", "adsb-long", "adsb-short", "btle", "zigbee") else fs_hz)))
-        gen_n = max(4096, int(round(n_samples * gen_fs / fs_hz)))
+        gen_n = max(4096, round(n_samples * gen_fs / fs_hz))
         meta = dict(TorchSigDefaults().default_dataset_metadata)
         meta["num_iq_samples_dataset"] = gen_n
         meta["sample_rate"] = gen_fs
@@ -777,10 +797,7 @@ def _generate_waveform(
         ds = TorchSigIterableDataset(metadata=meta, signal_generators=[cls_name], seed=int(p.get("seed", rng.integers(0, 100_000))))
         sample = next(iter(ds))
         raw_iq = np.asarray(sample.data, dtype=np.complex128).ravel()
-        if abs(gen_fs - fs_hz) > 1.0:
-            wav = sp_signal.resample(raw_iq, n_samples)
-        else:
-            wav = raw_iq[:n_samples] if raw_iq.size >= n_samples else np.pad(raw_iq, (0, n_samples - raw_iq.size))
+        wav = sp_signal.resample(raw_iq, n_samples) if abs(gen_fs - fs_hz) > 1.0 else np.pad(raw_iq[:n_samples], (0, max(0, n_samples - raw_iq.size)))
         extra_meta.update({"class_name": cls_name, "gen_fs_hz": gen_fs})
 
     elif kind == "captured_iq":
@@ -790,7 +807,7 @@ def _generate_waveform(
         else:
             raise ValueError("captured_iq requires waveform_params['iq'] ndarray")
         if abs(src_fs - fs_hz) > 1.0 and raw_iq.size >= 32:
-            n_tgt = max(64, int(round(raw_iq.size * fs_hz / src_fs)))
+            n_tgt = max(64, round(raw_iq.size * fs_hz / src_fs))
             raw_iq = sp_signal.resample(raw_iq, n_tgt)
         if raw_iq.size < n_samples:
             reps = math.ceil(n_samples / max(1, raw_iq.size))
@@ -806,7 +823,7 @@ def _generate_waveform(
 
 
 def _compute_gdop_2d(rx_pos: np.ndarray, ref_idx: int, target_pos: np.ndarray) -> float:
-    if rx_pos.shape[0] < 3:  # noqa: PLR2004
+    if rx_pos.shape[0] < 3:
         return 999.0
     p_ref = rx_pos[ref_idx, :2]
     d_ref = target_pos[:2] - p_ref
@@ -869,7 +886,7 @@ def render_multisite_tdoa_scenario(cfg: MultiSiteScenarioConfig) -> MultiSiteSce
 
     fs = float(cfg.sample_rate_hz)
     fc = float(cfg.carrier_hz)
-    n_out = max(128, int(round(float(cfg.duration_s) * fs)))
+    n_out = max(128, round(float(cfg.duration_s) * fs))
     clocks = cfg.site_clocks if cfg.site_clocks is not None else tuple(SiteClockSpec() for _ in range(n_rx))
     if len(clocks) != n_rx:
         raise ValueError("site_clocks length must match rx_poses length")
@@ -877,7 +894,12 @@ def render_multisite_tdoa_scenario(cfg: MultiSiteScenarioConfig) -> MultiSiteSce
     targets = [e for e in cfg.emitters if e.is_target]
     target = targets[0] if targets else cfg.emitters[0]
     target_fc = float(target.center_freq_hz if target.center_freq_hz is not None else fc)
+    for em in cfg.emitters:
+        if em.center_freq_hz is not None and abs(float(em.center_freq_hz) - fc) > 0.5 * fs:
+            raise ValueError(f"emitter {em.emitter_id!r} is centred outside the captured band of {fs} Hz around {fc} Hz and would alias into it")
 
+    if any(int(r.num_elements) > 1 for r in cfg.rx_poses):
+        raise ValueError("render_multisite_tdoa_scenario renders one element per site; rx num_elements > 1 is not supported")
     provider = resolve_rt_provider(
         cfg.rt_backend,
         max_depth=cfg.max_rt_depth,
@@ -886,9 +908,9 @@ def render_multisite_tdoa_scenario(cfg: MultiSiteScenarioConfig) -> MultiSiteSce
         earth_curvature_k=cfg.earth_curvature_k,
     )
 
-    any_moving = any(np.linalg.norm(e.velocity_enu_mps) > 1e-6 for e in cfg.emitters) or any(
-        np.linalg.norm(r.velocity_enu_mps) > 1e-6 for r in cfg.rx_poses
-    )
+    velocities = [e.velocity_enu_mps for e in (*cfg.emitters, *cfg.rx_poses)]
+    velocities += [sc.get("vel_enu_mps", (0.0, 0.0, 0.0)) for sc in cfg.scene.metadata.get("diffuse_scatterers", ())]
+    any_moving = any(np.linalg.norm(v) > 1e-6 for v in velocities)
 
     def _poses_at(t_s: float) -> tuple[list[EndpointPose], list[EndpointPose]]:
         tx_p = []
@@ -902,50 +924,47 @@ def render_multisite_tdoa_scenario(cfg: MultiSiteScenarioConfig) -> MultiSiteSce
             p0 = np.asarray(r.position_enu_m, dtype=np.float64)
             vv = np.asarray(r.velocity_enu_mps, dtype=np.float64)
             pos = p0 + vv * t_s
-            rx_p.append(EndpointPose(r.entity_id, (float(pos[0]), float(pos[1]), float(pos[2])), r.velocity_enu_mps, polarization=r.polarization))
+            rx_p.append(EndpointPose(r.entity_id, (float(pos[0]), float(pos[1]), float(pos[2])), r.velocity_enu_mps, antenna_pattern=r.antenna_pattern, polarization=r.polarization))
         return tx_p, rx_p
 
     # Solve raytraced PathTable(s)
     # Use a common shared clock pedestal >= max(|clock_offset_s|) so negative clock biases remain strictly causal
-    max_abs_clk = max((abs(float(c.clock_offset_s)) for c in clocks), default=0.0)
-    clock_floor_s = max_abs_clk + (2.0e-6 if max_abs_clk > 0.0 else 0.0)
+    max_abs_clk = max((abs(float(c.clock_offset_s)) + abs(float(c.clock_drift_ppb)) * 1e-9 * float(cfg.duration_s) for c in clocks), default=0.0)
+    clk_floor_samp = math.ceil((max_abs_clk + 2.0e-6) * fs) if max_abs_clk > 0.0 else 0
+    clock_floor_s = clk_floor_samp / fs
 
-    # First estimate upper bound on propagation delay for preroll
+    # Exact t = 0 table for the ground truth (with path details when supported)
+    tx_0, rx_0 = _poses_at(0.0)
+    path_details_t0: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    if hasattr(provider, "solve_with_details"):
+        table_t0, path_details_t0 = provider.solve_with_details(cfg.scene, tx_0, rx_0, carrier_hz=fc, epoch_s=0.0)
+    else:
+        table_t0 = provider.solve(cfg.scene, tx_0, rx_0, carrier_hz=fc, epoch_s=0.0)
+
+    # The preroll covers the longest path, so that every echo is already present when the capture starts
     max_geom_d = 0.0
     for rx in cfg.rx_poses:
         pr = np.asarray(rx.position_enu_m, dtype=np.float64)
         for em in cfg.emitters:
             pe = np.asarray(em.position_enu_m, dtype=np.float64)
             max_geom_d = max(max_geom_d, float(np.linalg.norm(pr - pe)))
-    max_delay_est_s = max_geom_d / C_LIGHT_MPS * 1.35 + clock_floor_s + 64.0 / fs
-    preroll_n = int(math.ceil(max_delay_est_s * fs)) + 192
-    total_n = preroll_n + n_out
-    total_dur_s = total_n / fs
+    longest_path_s = float(np.max(table_t0.delay_s, initial=0.0, where=table_t0.valid))
+    max_delay_est_s = max(max_geom_d / C_LIGHT_MPS * 1.35, longest_path_s) + clock_floor_s + 64.0 / fs
+    preroll_n = math.ceil(max_delay_est_s * fs) + 192
+    total_n = preroll_n + n_out + clk_floor_samp + _PIPELINE_MARGIN_SAMPLES
 
-    # Anchor keyframes covering [-preroll_s, +duration_s] relative to t0_utc_ns
+    # Anchor keyframes covering the whole rendered span relative to t0_utc_ns
     t_start_rel = -preroll_n / fs
-    path_details_t0: dict[tuple[str, str], list[dict[str, Any]]] = {}
     if any_moving:
         n_kf = max(3, int(cfg.num_moving_keyframes))
-        kf_times_s = np.linspace(t_start_rel, float(cfg.duration_s), n_kf)
+        kf_times_s = np.linspace(t_start_rel, t_start_rel + total_n / fs, n_kf)
         kf_tables = []
         for tk in kf_times_s:
             tx_p, rx_p = _poses_at(float(tk))
             kf_tables.append(provider.solve(cfg.scene, tx_p, rx_p, carrier_hz=fc, epoch_s=float(tk)))
-        # Solve exact t=0 table for ground truth (with path details when supported)
-        tx_0, rx_0 = _poses_at(0.0)
-        if hasattr(provider, "solve_with_details"):
-            table_t0, path_details_t0 = provider.solve_with_details(cfg.scene, tx_0, rx_0, carrier_hz=fc, epoch_s=0.0)
-        else:
-            table_t0 = provider.solve(cfg.scene, tx_0, rx_0, carrier_hz=fc, epoch_s=0.0)
         path_tables = tuple(kf_tables)
         sample_times_rel = np.arange(total_n, dtype=np.float64) / fs + t_start_rel
     else:
-        tx_0, rx_0 = _poses_at(0.0)
-        if hasattr(provider, "solve_with_details"):
-            table_t0, path_details_t0 = provider.solve_with_details(cfg.scene, tx_0, rx_0, carrier_hz=fc, epoch_s=0.0)
-        else:
-            table_t0 = provider.solve(cfg.scene, tx_0, rx_0, carrier_hz=fc, epoch_s=0.0)
         kf_times_s = None
         kf_tables = None
         path_tables = (table_t0,)
@@ -989,6 +1008,15 @@ def render_multisite_tdoa_scenario(cfg: MultiSiteScenarioConfig) -> MultiSiteSce
             wav_unit *= mask
             if em.emitter_id == target.emitter_id:
                 target_bursts = tuple((float(b0), float(b1)) for b0, b1 in em.burst_windows_s)
+        if em.tx_hw_impairments:
+            if em.burst_windows_s is not None:
+                edges = np.flatnonzero(np.diff(np.concatenate(([0.0], mask, [0.0]))))
+                on_air = [(int(a), int(b)) for a, b in zip(edges[::2], edges[1::2], strict=True)]
+            else:
+                nz = np.flatnonzero(np.abs(wav_unit) > 0.0)
+                on_air = [(int(nz[0]), int(nz[-1]) + 1)] if nz.size else []
+            bw_frac = min(1.0, max(0.05, float(em.bandwidth_hz) / fs))
+            wav_unit = _apply_tx_hw_per_burst(wav_unit, em.tx_hw_impairments, e_rng, on_air, bw_frac=bw_frac)
         amp_w = math.sqrt(max(1e-24, dbm_to_watts(float(em.tx_power_dbm))))
         tx_wavs[em.emitter_id] = (wav_unit * amp_w).astype(np.complex64)
         tx_freqs[em.emitter_id] = float(em.center_freq_hz if em.center_freq_hz is not None else fc)
@@ -1025,21 +1053,11 @@ def render_multisite_tdoa_scenario(cfg: MultiSiteScenarioConfig) -> MultiSiteSce
                     sample_times_rel,
                     tx_id=em.emitter_id,
                     rx_id=rx.entity_id,
+                    freq_offset_hz=tx_freqs[em.emitter_id] - fc,
                 )
             else:
-                prop = ch_rend.apply(tx_wavs[em.emitter_id], table_t0, tx_id=em.emitter_id, rx_id=rx.entity_id)
+                prop = ch_rend.apply(tx_wavs[em.emitter_id], table_t0, tx_id=em.emitter_id, rx_id=rx.entity_id, freq_offset_hz=tx_freqs[em.emitter_id] - fc)
             components[em.emitter_id] = prop
-
-        # Exact trim offset compensates ONLY common FIR latency + preroll + clock_floor_s
-        # so residual signal arrival time equals true physical tau + per-site clock_offset_s!
-        fir_lat = 31 if not any_moving else 0
-        clk_floor_samp = int(round(clock_floor_s * fs))
-        rx_clk_lat = 31 if (clock_floor_s + float(clk.clock_offset_s) > 0.0 and abs(float(clk.clock_drift_ppb)) < 1e-12) else 0
-        # Keep fractional remainder inside receiver delay line when clock_floor_s is non-integer samples
-        trim_start = preroll_n + fir_lat + clk_floor_samp + rx_clk_lat
-        if trim_start + n_out > total_n:
-            pad = (trim_start + n_out) - total_n
-            components = {k: np.pad(v, (0, pad)) for k, v in components.items()}
 
         r_cfg = ReceiverConfig(
             receiver_id=rx.entity_id,
@@ -1053,22 +1071,33 @@ def render_multisite_tdoa_scenario(cfg: MultiSiteScenarioConfig) -> MultiSiteSce
             clock_offset_s=clk.clock_offset_s,
             clock_drift_ppb=clk.clock_drift_ppb,
             couple_clock_to_lo=clk.couple_clock_to_lo,
+            allan_dev_1s=clk.allan_dev_1s,
+            phase_noise_deg=math.degrees(float(clk.phase_noise_rad_rms)),
             clock_common_floor_s=clock_floor_s,
             agc_enabled=clk.agc_enabled,
             adc_full_scale_dbm=clk.adc_full_scale_dbm,
-            adc_bits=clk.adc_bits,
+            adc_bits=int(clk.adc_clip_bits) if clk.adc_clip_bits > 0 else clk.adc_bits,
             limiter_config=clk.limiter_config,
             oob_bursts=tuple(clk.oob_bursts),
             seed=(int(cfg.seed) * 1009 + r_i * 73) & 0x7FFFFFFF,
         )
         chain = ReceiverChain(r_cfg)
-        rx_out = chain.process_components(components, component_freqs_hz=tx_freqs, start_sample=0)
+        # Only the preroll, the filter latencies and the common clock floor are trimmed, so a signal's arrival time in the
+        # output equals its physical delay plus the site's clock offset
+        trim_start = preroll_n + ch_rend.pipeline_latency_samples + clk_floor_samp + chain.clock_latency_samples
+        # The receiver was already running before the capture: settle the AGC on the exported window, not on
+        # the artificial silence at the start of the preroll
+        rx_out = chain.process_components(
+            components, component_freqs_hz=tx_freqs, start_sample=-trim_start, agc_prime_window=(trim_start, trim_start + n_out)
+        )
         iq_trim = rx_out.iq[trim_start : trim_start + n_out].astype(np.complex64, copy=True)
         site_iq[rx.entity_id] = iq_trim
         clipped_frac[r_i] = float(rx_out.clipped_fraction)
 
-        # Measure true SNR & SINR over the trimmed output window (using active target burst samples)
-        tgt_stem = components[target.emitter_id][trim_start : trim_start + n_out].astype(np.complex128)
+        # Measure true SNR & SINR over the capture (using active target burst samples). The components have not been through
+        # the clock stage, so its latency is not trimmed: a stem is aligned with the site's IQ but for the clock offset
+        stem_window = slice(preroll_n + ch_rend.pipeline_latency_samples, preroll_n + ch_rend.pipeline_latency_samples + n_out)
+        tgt_stem = components[target.emitter_id][stem_window].astype(np.complex128)
         clean_target_stems[rx.entity_id] = tgt_stem.astype(np.complex64)
         noise_w = max(1e-30, thermal_noise_power_watts(fs, noise_figure_db=clk.noise_figure_db))
         active_mask = np.abs(tgt_stem) ** 2 > 0.05 * max(1e-30, float(np.max(np.abs(tgt_stem) ** 2)))
@@ -1079,7 +1108,7 @@ def render_multisite_tdoa_scenario(cfg: MultiSiteScenarioConfig) -> MultiSiteSce
         for em in cfg.emitters:
             if em.emitter_id == target.emitter_id:
                 continue
-            st_i = components[em.emitter_id][trim_start : trim_start + n_out].astype(np.complex128)
+            st_i = components[em.emitter_id][stem_window].astype(np.complex128)
             p_int += float(np.mean(np.abs(st_i[active_mask]) ** 2))
         intf_w[r_i] = p_int
         snr_db[r_i] = 10.0 * math.log10(max(1e-18, p_sig / noise_w))
@@ -1090,14 +1119,11 @@ def render_multisite_tdoa_scenario(cfg: MultiSiteScenarioConfig) -> MultiSiteSce
         lna_gain_db_arr[r_i] = float(clk.lna_gain_db)
         adc_fs_dbm_arr[r_i] = float(clk.adc_full_scale_dbm)
         raw_d = path_details_t0.get((rx.entity_id, target.emitter_id), [])
-        diff_e = np.asarray(target.position_enu_m, dtype=np.float64) - np.asarray(rx.position_enu_m, dtype=np.float64)
-        v_rel_e = np.asarray(target.velocity_enu_mps, dtype=np.float64) - np.asarray(rx.velocity_enu_mps, dtype=np.float64)
         echo_recs: list[dict[str, Any]] = []
         for rec in raw_d:
-            az_e = math.radians(float(rec["aoa_az_deg"]))
-            el_e = math.radians(float(rec["aoa_el_deg"]))
-            u_rx_e = np.array([math.sin(az_e) * math.cos(el_e), math.cos(az_e) * math.cos(el_e), math.sin(el_e)], dtype=np.float64)
-            fd_e = -(target_fc / C_LIGHT_MPS) * float(np.dot(u_rx_e, v_rel_e))
+            # Path shortening rate from both ends of the ray, plus the motion of a scatterer
+            closing = float(np.dot(rec["departure_enu"], target.velocity_enu_mps) + np.dot(rec["arrival_enu"], rx.velocity_enu_mps))
+            fd_e = target_fc * (closing / C_LIGHT_MPS - float(rec["scatterer_delay_rate"]))
             echo_recs.append({
                 "delay_s": float(rec["delay_s"]),
                 "doppler_hz": float(fd_e),
@@ -1108,12 +1134,10 @@ def render_multisite_tdoa_scenario(cfg: MultiSiteScenarioConfig) -> MultiSiteSce
                 "aoa_az_deg": float(rec["aoa_az_deg"]),
                 "aoa_el_deg": float(rec["aoa_el_deg"]),
             })
-        if not echo_recs and np.linalg.norm(diff_e) > 1e-6:
-            pass
         true_echoes_map[rx.entity_id] = echo_recs
         c_lo = float(clk.cfo_hz)
         if clk.couple_clock_to_lo and abs(float(clk.clock_drift_ppb)) > 0.0:
-            c_lo += fc * float(clk.clock_drift_ppb) * 1e-9
+            c_lo -= fc * float(clk.clock_drift_ppb) * 1e-9
         eff_cfo[r_i] = c_lo
 
     # Exact ground truth matrices
@@ -1241,7 +1265,7 @@ def render_dual_channel_cvtt_scenario(
     hardware counter offsets (``local_sample_offsets``) plus fractional remainder + continuous SRO inside
     DSP so multi-ms buffers never allocate empty zero preroll.
     """
-    from torchsig.geo.gnss_constellation import (
+    from torchsig.geo.gnss_constellation import (  # noqa: PLC0415 - that module imports this one
         GNSS_BAND_CARRIERS_HZ,
         build_gnss_sky_constellation,
         simulate_gnss_channel_b_capture,
@@ -1260,26 +1284,30 @@ def render_dual_channel_cvtt_scenario(
 
     for rx, lo in zip(rx_poses, lo_specs, strict=True):
         # Partition boot offset into integer Ch-A samples + fractional sub-sample remainder
-        n_boot_a = int(round(float(lo.boot_clock_offset_s) * float(surv_fs_hz)))
+        n_boot_a = round(float(lo.boot_clock_offset_s) * float(surv_fs_hz))
         rem_a_s = float(lo.boot_clock_offset_s) - float(n_boot_a) / float(surv_fs_hz)
         ch_a_offsets_int[rx.entity_id] = n_boot_a
         ch_a_true_clk[rx.entity_id] = float(lo.boot_clock_offset_s)
-        # Shared oscillator scaling: f_LO_A / f_LO_B == carrier_hz / gnss_fc!
-        ch_a_true_lo[rx.entity_id] = float(lo.freq_offset_ppm) * 1e-6 * float(carrier_hz)
-        ch_b_true_lo[rx.entity_id] = float(lo.freq_offset_ppm) * 1e-6 * float(gnss_fc)
+        # Shared oscillator scaling: f_LO_A / f_LO_B == carrier_hz / gnss_fc! Values are the resulting
+        # BASEBAND shifts, so a fast oscillator (+ppm) is negative on both channels.
+        ch_a_true_lo[rx.entity_id] = -float(lo.freq_offset_ppm) * 1e-6 * float(carrier_hz)
+        ch_b_true_lo[rx.entity_id] = -float(lo.freq_offset_ppm) * 1e-6 * float(gnss_fc)
         ch_a_clocks.append(
             SiteClockSpec(
                 clock_offset_s=rem_a_s,
                 clock_drift_ppb=float(lo.freq_offset_ppm) * 1000.0,
                 cfo_hz=0.0,
-                cfo_drift_hz_per_s=float(lo.drift_rate_ppb_per_s) * 1e-9 * float(carrier_hz),
+                cfo_drift_hz_per_s=-float(lo.drift_rate_ppb_per_s) * 1e-9 * float(carrier_hz),
                 couple_clock_to_lo=True,
                 noise_figure_db=lo.noise_figure_db,
                 lna_gain_db=lo.lna_gain_db,
                 lna_p1db_dbm=lo.lna_p1db_dbm,
                 adc_full_scale_dbm=lo.adc_full_scale_dbm,
                 adc_bits=lo.adc_bits,
+                adc_clip_bits=lo.adc_clip_bits,
                 agc_enabled=lo.agc_enabled,
+                allan_dev_1s=lo.allan_dev_1s,
+                phase_noise_rad_rms=lo.phase_noise_rad_rms,
                 limiter_config=lo.limiter_config,
                 oob_bursts=tuple(lo.oob_bursts),
             )
@@ -1319,6 +1347,7 @@ def render_dual_channel_cvtt_scenario(
         allan_dev_1s_per_site=[lo.allan_dev_1s for lo in lo_specs],
         adc_bits_per_site=[lo.adc_clip_bits for lo in lo_specs],
         inter_channel_drift_ps_per_s=[lo.inter_channel_drift_ps_per_s for lo in lo_specs],
+        phase_noise_rad_rms_per_site=[lo.phase_noise_rad_rms for lo in lo_specs],
         seed=int(seed) + 31,
     )
 

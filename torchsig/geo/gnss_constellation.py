@@ -417,6 +417,9 @@ class GNSSChannelBCapture:
     per_epoch_true_freq_offsets_ppm: dict[str, list[float]] = field(default_factory=dict)
 
 
+_EARTH_RADIUS_M = 6_371_000.0
+_EARTH_ROTATION_RADPS = 7.292115e-5
+
 _PRN_CACHE: dict[tuple[str, int], np.ndarray] = {}
 
 
@@ -435,7 +438,11 @@ def _lfsr_bits(length: int, taps: tuple[int, ...], seed_state: int) -> np.ndarra
 
 
 def _get_primary_prn(tag: str, prn_id: int) -> np.ndarray:
-    """Generate deterministic orthogonal Gold/LFSR/m-sequence bipolar (+/-1) PRN codes."""
+    """Deterministic +/-1 stand-in codes of the right length and rate, not the published ones (except ``g2``).
+
+    Some repeat or correlate more than the real codes do (up to 0.6 for ``e6_b``/``e6_c``), and the secondary codes are
+    simplified too, so a real receiver cannot track them. The published codes are in ``torchsig.protocols.gnss``.
+    """
     key = (tag, int(prn_id))
     cached = _PRN_CACHE.get(key)
     if cached is not None:
@@ -587,6 +594,25 @@ def _eval_gnss_e5b_at_times(
     return (sig_i + 1j * sig_q) / math.sqrt(2.0)
 
 
+def _altboc_constant_envelope(sa_i: np.ndarray, sa_q: np.ndarray, sb_i: np.ndarray, sb_q: np.ndarray, subcarrier_cycles: np.ndarray) -> np.ndarray:
+    """Constant-envelope AltBOC of four equal-power +/-1 chip streams (Galileo OS SIS ICD, E5 signal, equation 3).
+
+    ``a`` is the lower sideband and ``b`` the upper one. The four-level sub-carriers and the product terms make the
+    magnitude exactly 1 at every instant, so no sample needs limiting.
+    """
+    r2 = math.sqrt(2.0)
+    single = 0.5 * np.array([r2 + 1, 1, -1, -r2 - 1, -r2 - 1, -1, 1, r2 + 1])
+    product = 0.5 * np.array([1 - r2, 1, -1, r2 - 1, r2 - 1, -1, 1, 1 - r2])
+    k = np.floor(8.0 * subcarrier_cycles).astype(np.int64) % 8
+    q = (k - 2) % 8  # a quarter of a sub-carrier period earlier
+    ea, eb = sa_i + 1j * sa_q, sb_i + 1j * sb_q
+    pa = sb_i * sb_q * (sa_q + 1j * sa_i)
+    pb = sa_i * sa_q * (sb_q + 1j * sb_i)
+    out = ea * (single[k] - 1j * single[q]) + eb * (single[k] + 1j * single[q])
+    out += pa * (product[k] - 1j * product[q]) + pb * (product[k] + 1j * product[q])
+    return out / (2.0 * r2)
+
+
 def _eval_gnss_e5_altboc_at_times(
     t_code_s: np.ndarray,
     *,
@@ -616,16 +642,7 @@ def _eval_gnss_e5_altboc_at_times(
         sa_q = sa_q * nh20[ms_idx % 20]
         sb_q = sb_q * sq100[ms_idx % 100]
 
-    ph_sub = 2.0 * math.pi * f_sub * t_code_s
-    sc_s = np.sign(np.sin(ph_sub))
-    sc_c = np.sign(np.cos(ph_sub))
-    sc_s = np.where(sc_s == 0.0, 1.0, sc_s)
-    sc_c = np.where(sc_c == 0.0, 1.0, sc_c)
-    ea = sa_i + 1j * sa_q
-    eb = sb_i + 1j * sb_q
-    linear = ea * (sc_c - 1j * sc_s) + eb * (sc_c + 1j * sc_s)
-    # Constant-envelope projection onto unit circle (8-PSK AltBOC)
-    return np.exp(1j * np.angle(linear + 1e-12))
+    return _altboc_constant_envelope(sa_i, sa_q, sb_i, sb_q, f_sub * t_code_s)
 
 
 def _eval_gnss_qpsk_1ms_at_times(
@@ -693,12 +710,8 @@ def _eval_gnss_b2_aceboc_at_times(
         sq100 = np.asarray(GALILEO_E5B_SEC_Q, dtype=np.float64)
         sa_q = sa_q * nh20[ms_idx % 20]
         sb_q = sb_q * sq100[ms_idx % 100]
-    ph_sub = 2.0 * math.pi * f_sub * t_code_s
-    sc_s = np.where(np.sign(np.sin(ph_sub)) == 0.0, 1.0, np.sign(np.sin(ph_sub)))
-    sc_c = np.where(np.sign(np.cos(ph_sub)) == 0.0, 1.0, np.sign(np.cos(ph_sub)))
-    ea = sa_i + 1j * sa_q
-    eb = sb_i + 1j * sb_q
-    return np.exp(1j * np.angle(ea * (sc_c - 1j * sc_s) + eb * (sc_c + 1j * sc_s) + 1e-12))
+    # ACE-BOC with four equal-power components is the same waveform as AltBOC
+    return _altboc_constant_envelope(sa_i, sa_q, sb_i, sb_q, f_sub * t_code_s)
 
 
 def _eval_gnss_l2c_at_times(
@@ -890,6 +903,31 @@ def generate_gnss_l6_waveform(
     return _eval_gnss_signal_at_times("l6", t, prn_id=prn_id, chip_rate_hz=chip_rate_hz), float(chip_rate_hz)
 
 
+def _circular_orbit_velocity_enu(
+    pos_enu_m: tuple[float, float, float], speed_mps: float, inclination_deg: float, origin_lat_deg: float, *, ascending: bool,
+) -> tuple[float, float, float]:
+    """Earth-fixed velocity (ENU axes of the origin) of a satellite on a circular orbit of the given inclination.
+
+    ``speed_mps`` is the inertial speed. The velocity is perpendicular to the line from the Earth's centre, its heading
+    follows from the inclination and the satellite's own latitude, and the Earth's rotation is subtracted. A satellite
+    placed further from the equator than its inclination allows flies due east.
+    """
+    lat = math.radians(float(origin_lat_deg))
+    pole = np.array([0.0, math.cos(lat), math.sin(lat)])
+    r = np.asarray(pos_enu_m, dtype=np.float64) + np.array([0.0, 0.0, _EARTH_RADIUS_M])
+    r_hat = r / float(np.linalg.norm(r))
+    east = np.cross(pole, r_hat)
+    cos_sv_lat = float(np.linalg.norm(east))
+    if math.isclose(cos_sv_lat, 0.0, abs_tol=1e-9):  # exactly over a pole every heading is the same
+        east, cos_sv_lat = np.array([1.0, 0.0, 0.0]), 1.0
+    east = east / float(np.linalg.norm(east))
+    north = np.cross(r_hat, east)
+    sin_heading = min(1.0, math.cos(math.radians(float(inclination_deg))) / cos_sv_lat)
+    cos_heading = math.sqrt(1.0 - sin_heading**2) * (1.0 if ascending else -1.0)
+    v = float(speed_mps) * (sin_heading * east + cos_heading * north) - np.cross(_EARTH_ROTATION_RADPS * pole, r)
+    return (float(v[0]), float(v[1]), float(v[2]))
+
+
 def build_gnss_sky_constellation(
     origin_lla: tuple[float, float, float] = (0.0, 0.0, 0.0),
     *,
@@ -902,14 +940,19 @@ def build_gnss_sky_constellation(
     include_low_el_stress_sv: bool = True,
     seed: int = 42,
 ) -> tuple[SVEphemerisState, ...]:
-    """Build a realistic MEO/IGSO sky constellation in local ENU coordinates with non-zero SV clock biases."""
-    _ = origin_lla
+    """Build a MEO/IGSO sky in local ENU coordinates with non-zero SV clock biases.
+
+    Satellites are spread over the sky at the right orbit radius and move on circular orbits of the right speed and
+    inclination seen from the latitude in ``origin_lla``. They are not real almanac positions; use
+    ``torchsig.world`` orbits for those.
+    """
     rng = np.random.default_rng(int(seed) & 0xFFFFFFFF)
+    rng_leg = np.random.default_rng([int(seed) & 0xFFFFFFFF, 1])  # ascending or descending, apart from the other draws
     svs: list[SVEphemerisState] = []
     glo_fdma_slots = (-6, -4, -2, 0, 2, 4, 5, -5, -3, -1, 1, 3, 6, -7)
 
     def _add_group(
-        prefix: str, const: GNSSConstellation, count: int, orbit_r_m: float, speed_mps: float,
+        prefix: str, const: GNSSConstellation, count: int, orbit_r_m: float, speed_mps: float, incl_deg: float,
         prn_base: int, sigs: tuple[str, ...] = (), is_glo: bool = False,
     ) -> None:
         for i in range(int(count)):
@@ -921,15 +964,13 @@ def build_gnss_sky_constellation(
                 el_deg = float(np.clip(el_deg + rng.uniform(-4.0, 4.0), min_elev_deg, 84.0))
             az = math.radians(az_deg)
             el = math.radians(el_deg)
-            r_earth = 6_371_000.0
+            r_earth = _EARTH_RADIUS_M
             rho = -r_earth * math.sin(el) + math.sqrt((r_earth * math.sin(el)) ** 2 + orbit_r_m**2 - r_earth**2)
             u_e = math.sin(az) * math.cos(el)
             u_n = math.cos(az) * math.cos(el)
             u_u = math.sin(el)
             pos = (rho * u_e, rho * u_n, rho * u_u)
-            t_vec = np.array([-u_n, u_e, 0.25 * u_u], dtype=np.float64)
-            t_vec /= max(1e-9, float(np.linalg.norm(t_vec)))
-            vel = tuple(float(v) for v in (speed_mps * t_vec))
+            vel = _circular_orbit_velocity_enu(pos, speed_mps, incl_deg, float(origin_lla[0]), ascending=bool(rng_leg.integers(2)))
             sv_clk_b = float(rng.uniform(-50e-6, 50e-6))
             sv_clk_d = float(rng.uniform(-5e-11, 5e-11))
             cn0 = float(37.0 + 11.0 * math.sin(el) + rng.uniform(-1.0, 1.0))
@@ -952,15 +993,15 @@ def build_gnss_sky_constellation(
             )
 
     if num_gps_l5 > 0:
-        _add_group("G", "GPS", num_gps_l5, 26_560_000.0, 3_874.0, 1, ("l5_e5a", "l2c"))
+        _add_group("G", "GPS", num_gps_l5, 26_560_000.0, 3_874.0, 55.0, 1, ("l5_e5a", "l2c"))
     if num_galileo_e5 > 0:
-        _add_group("E", "GAL", num_galileo_e5, 29_600_000.0, 3_670.0, 1, ("e5_altboc", "e6"))
+        _add_group("E", "GAL", num_galileo_e5, 29_600_000.0, 3_670.0, 56.0, 1, ("e5_altboc", "e6"))
     if num_beidou > 0:
-        _add_group("C", "BDS", num_beidou, 27_906_000.0, 3_780.0, 19, ("b2_aceboc", "b2i", "b3i"))
+        _add_group("C", "BDS", num_beidou, 27_906_000.0, 3_780.0, 55.0, 19, ("b2_aceboc", "b2i", "b3i"))
     if num_glonass > 0:
-        _add_group("R", "GLO", num_glonass, 25_508_000.0, 3_950.0, 1, ("g3", "g2", "g2_cdma"), is_glo=True)
+        _add_group("R", "GLO", num_glonass, 25_508_000.0, 3_950.0, 64.8, 1, ("g3", "g2", "g2_cdma"), is_glo=True)
     if num_qzss > 0:
-        _add_group("J", "QZS", num_qzss, 42_164_000.0, 3_075.0, 1, ("l5s", "l6"))
+        _add_group("J", "QZS", num_qzss, 42_164_000.0, 3_075.0, 41.0, 1, ("l5s", "l6"))
     return tuple(svs)
 
 
@@ -1010,6 +1051,18 @@ def _tropo_iono_delay_s(
     return (tropo_m + iono_z_m * iono_obliq + grad_m) / C_LIGHT_MPS
 
 
+def _random_walk_fm_step(rng: np.random.Generator, allan_dev_1s: float, dt_s: float) -> tuple[float, float]:
+    """Changes over ``dt_s`` of the fractional frequency and, beyond the old frequency times ``dt_s``, of the clock error [s].
+
+    Exact joint draw for random-walk FM with the given Allan deviation at 1 s: variances ``q^2 dt`` and ``q^2 dt^3 / 3``,
+    covariance ``q^2 dt^2 / 2``, so the Allan deviation does not depend on the epoch spacing.
+    """
+    from torchsig.receivers.chain import RWFM_STEP_PER_ADEV  # noqa: PLC0415 - loads torch, which this module does without
+
+    end, bridge = RWFM_STEP_PER_ADEV * allan_dev_1s * math.sqrt(dt_s) * rng.standard_normal(2)
+    return float(end), float((0.5 * end + bridge / math.sqrt(12.0)) * dt_s)
+
+
 def simulate_gnss_channel_b_capture(
     rx_poses: Sequence[EndpointPose],
     sv_ephemeris: Sequence[SVEphemerisState],
@@ -1035,6 +1088,7 @@ def simulate_gnss_channel_b_capture(
     allan_dev_1s_per_site: Sequence[float] | None = None,
     adc_bits_per_site: Sequence[int] | None = None,
     inter_channel_drift_ps_per_s: Sequence[float] | None = None,
+    phase_noise_rad_rms_per_site: Sequence[float] | None = None,
     seed: int = 101,
 ) -> GNSSChannelBCapture:
     """Simulate multi-site spare Channel-B GNSS IQ driven by free-running shared oscillators.
@@ -1058,7 +1112,8 @@ def simulate_gnss_channel_b_capture(
     adevs = [0.0] * n_rx if allan_dev_1s_per_site is None else [float(v) for v in allan_dev_1s_per_site]
     adc_bits = [0] * n_rx if adc_bits_per_site is None else [int(v) for v in adc_bits_per_site]
     ic_drifts = [0.0] * n_rx if inter_channel_drift_ps_per_s is None else [float(v) for v in inter_channel_drift_ps_per_s]
-    if not (len(b_offs) == len(f_ppms) == len(d_ppbs) == len(ic_dly) == len(adevs) == len(adc_bits) == len(ic_drifts) == n_rx):
+    pn_rads = [0.0] * n_rx if phase_noise_rad_rms_per_site is None else [float(v) for v in phase_noise_rad_rms_per_site]
+    if not (len(b_offs) == len(f_ppms) == len(d_ppbs) == len(ic_dly) == len(adevs) == len(adc_bits) == len(ic_drifts) == len(pn_rads) == n_rx):
         raise ValueError("Clock spec sequence lengths must match len(rx_poses)")
 
     mp_sv_set: set[str] = set()
@@ -1139,8 +1194,8 @@ def simulate_gnss_channel_b_capture(
             p_rx = np.asarray(rx.position_enu_m, dtype=np.float64)
             # Optional Allan-deviation random-walk frequency noise integration
             if dt_ep > 0.0 and adevs[r_i] > 0.0:
-                d_eps_rw = float(rng_root.normal(0.0, adevs[r_i] * math.sqrt(dt_ep)))
-                rw_b_state[r_i] += (rw_eps_state[r_i] + 0.5 * d_eps_rw) * dt_ep
+                d_eps_rw, d_b_rw = _random_walk_fm_step(rng_root, adevs[r_i], dt_ep)
+                rw_b_state[r_i] += rw_eps_state[r_i] * dt_ep + d_b_rw
                 rw_eps_state[r_i] += d_eps_rw
             # Instantaneous fractional clock offset eps(t) = ppm*1e-6 + drift_ppb*1e-9 * t + rw_eps
             eps_r = f_ppms[r_i] * 1e-6 + d_ppbs[r_i] * 1e-9 * t_ep_f + rw_eps_state[r_i]
@@ -1189,8 +1244,9 @@ def simulate_gnss_channel_b_capture(
                 tau_spoof = (float(inject_spoof_bias_m) / C_LIGHT_MPS) if (inject_spoof_sv_id is not None and sv.sv_id == inject_spoof_sv_id and r_i == 1) else 0.0
                 # Signal emitted at t_tx = t_true - tau_geom - tau_atm arrives with SV clock t_tx + tau_sv_clk
                 tau_eff = tau_geom + tau_atm - tau_sv_clk + tau_spoof
-                # Exact Doppler at RX: f_d_true = +(fc/c) * u_sv . v_sv (positive when approaching)
-                fd_true = (fc / C_LIGHT_MPS) * float(np.dot(u_sv, v_sv))
+                # Exact Doppler at RX: f_d = -(fc/c) * d(range)/dt = -(fc/c) * u_sv . v_sv, with u_sv pointing
+                # RX -> SV, so a receding SV (u_sv . v_sv > 0) gives a NEGATIVE Doppler
+                fd_true = -(fc / C_LIGHT_MPS) * float(np.dot(u_sv, v_sv))
                 # Measured baseband Doppler includes RX LO offset -eps_r * fc and SV clock drift +fc * sv_clk_drift
                 fd_meas = fd_true - eps_r * fc + fc * sv.sv_clock_drift_sps
                 # Exact code transmit time: Doppler stretch centered on snapshot epoch t_ep_f
@@ -1214,8 +1270,11 @@ def simulate_gnss_channel_b_capture(
                 elif r_i == 1 and inject_spoof_sv_id is not None and sv.sv_id == inject_spoof_sv_id:
                     mp_list.append(sv.sv_id)
 
+            if pn_rads[r_i] > 0.0:
+                iq = iq * np.exp(1j * pn_rads[r_i] * r_rng.standard_normal(n_samp))
+
             # Optional signed integer ADC quantization + clipping scaled to 4.5 * rms
-            if adc_bits[r_i] >= 4:
+            if adc_bits[r_i] >= 2:
                 levels = float((1 << (adc_bits[r_i] - 1)) - 1)
                 rms_i = max(float(np.sqrt(np.mean(np.abs(iq) ** 2))), 1e-12)
                 fs_amp = 4.5 * rms_i
@@ -1637,8 +1696,8 @@ def simulate_lower_gnss_multiband_capture(
         # Advance Allan-dev random walk once per epoch base
         for r_i, rx in enumerate(rx_poses):
             if dt_ep > 0.0 and adevs[r_i] > 0.0:
-                d_eps_rw = float(rng_root.normal(0.0, adevs[r_i] * math.sqrt(dt_ep)))
-                rw_b_state[r_i] += (rw_eps_state[r_i] + 0.5 * d_eps_rw) * dt_ep
+                d_eps_rw, d_b_rw = _random_walk_fm_step(rng_root, adevs[r_i], dt_ep)
+                rw_b_state[r_i] += rw_eps_state[r_i] * dt_ep + d_b_rw
                 rw_eps_state[r_i] += d_eps_rw
             eps_b = f_ppms[r_i] * 1e-6 + d_ppbs[r_i] * 1e-9 * t_ep_base + rw_eps_state[r_i]
             b_b = b_offs[r_i] + ic_dly[r_i] + (f_ppms[r_i] * 1e-6 * t_ep_base) + 0.5 * d_ppbs[r_i] * 1e-9 * (t_ep_base**2) + rw_b_state[r_i]
@@ -1715,7 +1774,7 @@ def simulate_lower_gnss_multiband_capture(
                         tau_atm = _tropo_iono_delay_s(p_rx, sv.elevation_deg, t_dwell, carrier_hz=f_sig, iono_z_l5_m=iono_z_l5_m)
                         tau_ifb = float(ifb_map.get(sig_b, 0.0)) * 1e-9
                         tau_eff = tau_geom + tau_atm - tau_sv_clk + tau_ifb + tau_spoof
-                        fd_true = (f_sig / C_LIGHT_MPS) * float(np.dot(u_sv, v_sv - v_rx))
+                        fd_true = -(f_sig / C_LIGHT_MPS) * float(np.dot(u_sv, v_sv - v_rx))
                         fd_bb = (f_sig - fc_lo_hz) + fd_true - eps_r * f_sig + f_sig * sv.sv_clock_drift_sps
                         t_code = (t_true - tau_eff) + t_local * (fd_true / f_sig)
                         amp = math.sqrt(10.0 ** (float(sv.cn0_dbhz) / 10.0) / fs)
@@ -1764,7 +1823,7 @@ def simulate_lower_gnss_multiband_capture(
 
             for r_i, rx in enumerate(rx_poses):
                 iq = site_iq_f64[rx.entity_id]
-                if adc_bits[r_i] >= 4:
+                if adc_bits[r_i] >= 2:
                     levels = float((1 << (adc_bits[r_i] - 1)) - 1)
                     rms_i = max(float(np.sqrt(np.mean(np.abs(iq) ** 2))), 1e-12)
                     scale = levels / (4.5 * rms_i)
@@ -2067,7 +2126,7 @@ def simulate_dual_antenna_cal_capture(
                     tau0 = rng0 / C_LIGHT_MPS + tau_atm - tau_sv_clk + tau_b
                     dtau_sp_geom = -float(np.dot(u_spoof, b_vec)) / C_LIGHT_MPS
                     tau1 = tau0 + dtau_sp_geom + dtau_c
-                fd_true = (f_sig / C_LIGHT_MPS) * float(np.dot(u0, v_sv))
+                fd_true = -(f_sig / C_LIGHT_MPS) * float(np.dot(u0, v_sv))
                 fd_bb = (f_sig - f_lo) + fd_true - eps_r * f_sig + f_sig * sv.sv_clock_drift_sps
                 amp = math.sqrt(10.0 ** ((float(sv.cn0_dbhz) + (float(spoof_all_svs_power_adv_db) if spoof_all_this_site else 0.0)) / 10.0) / fs)
                 lna_disp = _eval_lna_phase_dispersion_rad(ms, f_sig)
@@ -2234,8 +2293,7 @@ def simulate_dual_antenna_search_capture(
 
     for r_i, ms in enumerate(mast_specs):
         sid = ms.site_id
-        d_eps_rw = float(rng.normal(0.0, adevs[r_i] * math.sqrt(dt_h))) if (dt_h > 0.0 and adevs[r_i] > 0.0) else 0.0
-        rw_b = 0.5 * d_eps_rw * dt_h
+        d_eps_rw, rw_b = _random_walk_fm_step(rng, adevs[r_i], dt_h) if (dt_h > 0.0 and adevs[r_i] > 0.0) else (0.0, 0.0)
         eps_r = f_ppms[r_i] * 1e-6 + d_ppbs[r_i] * 1e-9 * t_ep + d_eps_rw
         b_tot_s = b_offs[r_i] + (f_ppms[r_i] * 1e-6 * t_ep) + 0.5 * d_ppbs[r_i] * 1e-9 * (t_ep**2) + rw_b
         n_boot = int(round(b_tot_s * fs))

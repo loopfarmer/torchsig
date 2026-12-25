@@ -54,6 +54,24 @@ def _resolve_mitsuba_variant(mi: Any, requested: str) -> str:
     return str(next(iter(sorted(avail))))
 
 
+def _radio_material_kwargs(material: dict[str, Any], *, diffuse_reflection: bool, default_scattering_coefficient: float) -> dict[str, float]:
+    """Arguments of ``sionna.rt.RadioMaterial`` for a scene material.
+
+    Sionna's own default scattering coefficient is 0, which gives diffuse paths no energy. With ``diffuse_reflection`` the
+    material's coefficient is passed on, or the default where the material has none; without it the coefficient stays 0,
+    since it would only take energy out of the specular path.
+    """
+    scattering = float(material.get("scattering_coefficient", 0.0)) or default_scattering_coefficient
+    if not 0.0 <= scattering <= 1.0:
+        raise ValueError(f"scattering coefficient must be in [0, 1], got {scattering}")
+    return {
+        "relative_permittivity": float(material.get("relative_permittivity", 5.0)),
+        "conductivity": float(material.get("conductivity", 0.03)),
+        "thickness": float(material.get("thickness", 0.25)),
+        "scattering_coefficient": scattering if diffuse_reflection else 0.0,
+    }
+
+
 def _atomic_write_bytes(dest: Path, data: bytes) -> None:
     tmp_path = dest.with_name(f".{dest.name}.tmp.{os.getpid()}")
     tmp_path.write_bytes(data)
@@ -70,6 +88,10 @@ class SionnaRTChannelProvider:
         ``exp(-j * 2 * pi * f_c * tau)`` (verified via startup free-space + 1-bounce self-check).
       - Caches immutable :class:`PathTable` artifacts atomically keyed by geometry, materials, carrier,
         poses, solver flags, seed, variant, and backend package versions.
+
+    ``default_scattering_coefficient`` is the field scattering coefficient ``S`` (scattered over incident reflected amplitude)
+    of materials without one, used with ``diffuse_reflection`` only. The value 0.2 is a choice at the low end of what
+    Degli-Esposti et al. (IEEE Trans. Antennas Propag. 55(1), 2007) report for building walls, not a standard.
     """
 
     provider_name = "sionna_rt"
@@ -90,7 +112,11 @@ class SionnaRTChannelProvider:
         seed: int = 17,
         cache_dir: str | Path | None = None,
         run_startup_self_check: bool = True,
+        default_scattering_coefficient: float = 0.2,
     ) -> None:
+        if not 0.0 <= default_scattering_coefficient <= 1.0:
+            raise ValueError(f"default_scattering_coefficient must be in [0, 1], got {default_scattering_coefficient}")
+        self.default_scattering_coefficient = float(default_scattering_coefficient)
         self.variant = str(variant)
         self.max_depth = int(max_depth)
         self.samples_per_src = int(samples_per_src)
@@ -241,6 +267,7 @@ class SionnaRTChannelProvider:
                 "edge_diffraction": self.edge_diffraction,
                 "synthetic_array": self.synthetic_array,
                 "seed": self.seed,
+                "default_scattering_coefficient": self.default_scattering_coefficient,
             },
             "tx": [(t.entity_id, t.position_enu_m, t.antenna_pattern, t.polarization, t.num_elements) for t in transmitters],
             "rx": [(r.entity_id, r.position_enu_m, r.antenna_pattern, r.polarization, r.num_elements) for r in receivers],
@@ -328,12 +355,13 @@ class SionnaRTChannelProvider:
                 faces = plane["faces"]
                 ply_file = tmp_root / f"plane_{idx}.ply"
                 trimesh.Trimesh(vertices=verts, faces=faces, process=False).export(str(ply_file))
-                mat_cfg = plane.get("material", {})
                 mat = rt.RadioMaterial(
                     name=str(plane.get("name", f"mat_{idx}")) + "_material",
-                    relative_permittivity=float(mat_cfg.get("relative_permittivity", 5.0)),
-                    conductivity=float(mat_cfg.get("conductivity", 0.03)),
-                    thickness=float(mat_cfg.get("thickness", 0.25)),
+                    **_radio_material_kwargs(
+                        plane.get("material", {}),
+                        diffuse_reflection=self.diffuse_reflection,
+                        default_scattering_coefficient=self.default_scattering_coefficient,
+                    ),
                 )
                 rt_scene.add(rt.SceneObject(fname=str(ply_file), name=str(plane.get("name", f"obj_{idx}")), radio_material=mat))
 

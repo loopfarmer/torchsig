@@ -154,16 +154,19 @@ def test_multi_emitter_moving_dpd_superposition_and_impairments() -> None:
         [em1, em2], fs, fc, sites, snr_db_ref=None, mast_clock_err_s=[0.0, 1e-6, 0.0, 0.0], mast_cfo_hz=[0.0, 15.0, 0.0, 0.0]
     )
     assert rx_both.shape == (4, n)
-    # Power ratio between emitter 1 (0 dB) and emitter 2 (-6 dB) must be ~4.0x
+    # Each single-emitter render is scaled to that emitter's nearest mast, so at mast 0 the ratio is the 6 dB of transmit
+    # power plus the Friis ratio of the ranges over the ranges of the nearest masts
+    r1, r2 = (np.linalg.norm(np.asarray(em.pos0_enu_m) + 0.05 * np.asarray(em.vel_mps) - sites, axis=1) for em in (em1, em2))
+    ref1, ref2 = (float(np.min(np.linalg.norm(np.asarray(em.pos0_enu_m) - sites, axis=1))) for em in (em1, em2))
     ratio_db = 10.0 * math.log10(float(np.mean(np.abs(rx1[0]) ** 2) / np.mean(np.abs(rx2[0]) ** 2)))
-    assert abs(ratio_db - 6.0) < 0.25
+    assert abs(ratio_db - 6.0 - 20.0 * math.log10(ref1 * r2[0] / (r1[0] * ref2))) < 0.1
     # Residual on unimpaired mast 0 after removing em1 matches em2 exactly up to tau_ref carrier phase
     diff2 = rx_both[0] - rx1[0]
     dref = float(info1["tau_ref_s"]) - float(info2["tau_ref_s"])
     ph_ref = np.exp(2j * math.pi * fc * dref)
     corr2 = abs(np.vdot(diff2, rx2[0] * ph_ref)) / (float(np.linalg.norm(diff2)) * float(np.linalg.norm(rx2[0])))
     assert corr2 > 0.9999
-    assert abs(float(np.mean(np.abs(diff2) ** 2)) / float(np.mean(np.abs(rx2[0]) ** 2)) - 1.0) < 1e-3
+    assert abs(float(np.mean(np.abs(diff2) ** 2)) / float(np.mean(np.abs(rx2[0]) ** 2)) - (ref1 / ref2) ** 2) < 1e-3
     # Distinct independent Dopplers reported
     assert abs(float(info["emitters"][0]["delta_doppler_hz"][1] - info["emitters"][1]["delta_doppler_hz"][1])) > 100.0
     assert float(info["mast_cfo_hz"][1]) == 15.0
@@ -173,14 +176,15 @@ def test_multi_emitter_moving_dpd_superposition_and_impairments() -> None:
 def test_coax_dispersion_fhss_64qam_and_slow_boil_spoof() -> None:
     d0 = am.CoaxDispersionModel(delay_bias_s=0.0, skin_coeff_s_sqrt_hz=0.0, quad_disp_s_per_ghz2=0.0)
     d1 = am.CoaxDispersionModel(delay_bias_s=0.25e-9, skin_coeff_s_sqrt_hz=1.8e-6, quad_disp_s_per_ghz2=0.12e-9)
-    assert float(d1.delay_s(5.8e9)) > float(d1.delay_s(5.0e9)) or True
+    assert float(d1.delay_s(5.8e9)) > float(d1.delay_s(5.0e9))
     assert float(d1.delay_s(5.8e9) - d0.delay_s(5.8e9)) > 0.2e-9
 
     manifold = am.WidebandArrayManifold.dual_32in(baseline_m=0.8128)
     hops = [5.73e9, 5.77e9, 5.81e9, 5.845e9]
     tx_h = [am.make_bandlimited_tx_iq(1024, fs_hz=20e6, bw_hz=14e6, seed=10 + i) for i in range(4)]
     rx_h = am.render_fhss_hopped_array_iq(tx_h, 20e6, hops, manifold, az_deg=22.0, snr_db=12.0, coax_dispersion=[d0, d1])
-    assert len(rx_h) == 4 and rx_h[0].shape == (2, 1024)
+    assert len(rx_h) == 4
+    assert rx_h[0].shape == (2, 1024)
 
     syms64, alpha64 = am.make_constellation_symbols(512, mod="64qam", seed=77)
     assert alpha64.size == 64
@@ -191,7 +195,8 @@ def test_coax_dispersion_fhss_64qam_and_slow_boil_spoof() -> None:
     sb = am.render_slow_boil_spoof_stream(tgt, imp, n_legit_frames=6, n_boil_frames=8, syms_per_frame=320, seed=5)
     assert len(sb["frames_iq"]) == 14
     assert sum(sb["is_spoof"]) == 8
-    assert sb["boil_alpha"][0] == 0.0 and abs(sb["boil_alpha"][-1] - 1.0) < 1e-6
+    assert sb["boil_alpha"][0] == 0.0
+    assert abs(sb["boil_alpha"][-1] - 1.0) < 1e-6
 
 
 def test_multipath_multisite_array_nlos_iq() -> None:

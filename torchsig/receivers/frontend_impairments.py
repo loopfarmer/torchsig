@@ -1,12 +1,14 @@
 """Physical RF front-end limiter nonlinearity & wideband LNA out-of-band (OOB) saturation."""
 
+# ruff: noqa: PLR2004 - guards against division by zero and telemetry thresholds
 from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Literal
 
 import numpy as np
+from numba import njit
 
 from torchsig.receivers.power import dbm_to_watts, thermal_noise_power_watts
 from torchsig.sessions.clock import derive_seed
@@ -16,8 +18,29 @@ __all__ = [
     "RFLimiterConfig",
     "apply_pin_limiter",
     "apply_wideband_lna_with_oob",
+    "counter_draws",
     "synthesize_oob_envelope",
 ]
+
+
+_NOISE_BLK_LEN = 4096
+# Drive |v|/v_sat at which v_sat * tanh(|v|/v_sat) has lost 1 dB: the root of tanh(x) / x = 10^(-1/20)
+_TANH_P1DB_DRIVE = 0.612465
+
+
+def counter_draws(seed: int, tag: str, source_id: str, start_sample: int, num_samples: int, cols: int = 2, *, uniform: bool = False) -> np.ndarray:
+    """Standard normal (or uniform on -0.5 ... 0.5) variates ``(num_samples, cols)`` that depend only on the absolute sample index."""
+    out = np.empty((max(0, num_samples), cols), dtype=np.float64)
+    pos, written = int(start_sample), 0
+    while written < num_samples:
+        block, offset = divmod(pos, _NOISE_BLK_LEN)
+        take = min(num_samples - written, _NOISE_BLK_LEN - offset)
+        rng = np.random.default_rng(derive_seed(seed, tag, source_id, block))
+        draws = rng.uniform(-0.5, 0.5, size=(_NOISE_BLK_LEN, cols)) if uniform else rng.standard_normal((_NOISE_BLK_LEN, cols))
+        out[written : written + take] = draws[offset : offset + take]
+        pos += take
+        written += take
+    return out
 
 
 @dataclass(frozen=True)
@@ -157,17 +180,10 @@ def synthesize_oob_envelope(
 
         # Modulation envelope fluctuation (constant-envelope CW/radar vs burst_noise/OFDM Rayleigh-like)
         if b.modulation in ("burst_noise", "ofdm_burst"):
-            rng = np.random.default_rng(derive_seed(int(seed), "oob_env", str(b.burst_id), bi, int(channel_index)))
-            # Smoothly correlate fluctuations to approx oob_bw_hz
-            raw_i = rng.standard_normal(n)
-            raw_q = rng.standard_normal(n)
-            fluct = np.sqrt(0.5 * (raw_i * raw_i + raw_q * raw_q))
-            fluct = np.clip(fluct, 0.2, 2.5)
-            k_len = max(1, min(65, int(round(fs / max(float(b.oob_bw_hz), fs / 65.0)))))
-            if k_len > 1:
-                ker = np.ones(k_len, dtype=np.float64) / k_len
-                fluct = np.convolve(fluct, ker, mode="same")
-            fluct /= max(float(np.sqrt(np.mean(fluct[in_win] ** 2))), 1e-12)
+            # Envelope of complex Gaussian noise of roughly the burst's bandwidth, unit mean power
+            k_len = max(1, min(65, round(fs / max(float(b.oob_bw_hz), fs / 65.0))))
+            w = counter_draws(int(seed), f"oob_env:{bi}:{int(channel_index)}", str(b.burst_id), int(start_sample), n + k_len - 1)
+            fluct = np.abs(np.convolve(w[:, 0] + 1j * w[:, 1], np.full(k_len, math.sqrt(0.5 / k_len)), mode="valid"))
             env *= fluct
 
         p_tot_w += p_lin_w * (env * env)
@@ -176,12 +192,32 @@ def synthesize_oob_envelope(
     return np.sqrt(np.maximum(p_tot_w, 0.0)), active
 
 
+@njit(cache=True)
+def _attack_release(amp: np.ndarray, start: float, alpha_on: float, alpha_rec: float) -> np.ndarray:
+    """One-pole follower of ``amp`` with separate coefficients for rising and falling input."""
+    out = np.empty(amp.size, dtype=np.float64)
+    cur = start
+    for i in range(amp.size):
+        cur += (alpha_on if amp[i] >= cur else alpha_rec) * (amp[i] - cur)
+        out[i] = cur
+    return out
+
+
+def _iip2_product(v_out: np.ndarray, iip2_dbm: float, gain_db: float) -> np.ndarray:
+    """Second-order product at baseband (real, from DC to the signal bandwidth), added on the in-phase axis.
+
+    Two tones of ``iip2_dbm`` each would give a beat at their difference frequency with the output power of one tone.
+    """
+    return (v_out.real**2 + v_out.imag**2) / math.sqrt(2.0 * dbm_to_watts(float(iip2_dbm) + float(gain_db)))
+
+
 def apply_pin_limiter(
     iq_w: np.ndarray,
     fs_hz: float,
     cfg: RFLimiterConfig,
     *,
     oob_amp_w: np.ndarray | None = None,
+    envelope_state: float = 0.0,
 ) -> tuple[np.ndarray, dict[str, float]]:
     """Apply physical Schottky/PIN diode RF limiter nonlinearity to antenna-port IQ (``sqrt(W)``).
 
@@ -192,6 +228,8 @@ def apply_pin_limiter(
          leading-edge spike bleed through before conductivity clamps the waveform.
       4. Exponential minority-carrier recovery tail (``recovery_tau_s``) holding attenuation
          and phase lag briefly after a high-power pulse ends.
+
+    ``envelope_state`` continues the diode state [sqrt(W)] of the previous block, given by its ``limiter_envelope_sqrt_w``.
     """
     x = np.asarray(iq_w, dtype=np.complex128).reshape(-1)
     n = x.size
@@ -201,6 +239,7 @@ def apply_pin_limiter(
             "limiter_compression_db_max": 0.0,
             "limiter_am_pm_deg_max": 0.0,
             "limiter_spike_bleed_samples": 0.0,
+            "limiter_envelope_sqrt_w": float(envelope_state),
         }
 
     fs = max(float(fs_hz), 1.0)
@@ -217,20 +256,14 @@ def apply_pin_limiter(
     # Stateful PIN diode conductivity envelope: finite turn-on delay + exponential carrier decay
     a_eff = a_inst
     spike_count = 0.0
+    env_last = float(envelope_state)
     if float(cfg.spike_leakage_s) > 0.0 or float(cfg.recovery_tau_s) > 0.0:
         tau_on = max(1.0 / fs, float(cfg.spike_leakage_s))
         tau_rec = max(1.0 / fs, float(cfg.recovery_tau_s))
         alpha_on = 1.0 - math.exp(-1.0 / (fs * tau_on)) if cfg.spike_leakage_s > 0.0 else 1.0
         alpha_rec = 1.0 - math.exp(-1.0 / (fs * tau_rec)) if cfg.recovery_tau_s > 0.0 else 1.0
-        env_s = np.empty(n, dtype=np.float64)
-        cur = 0.0
-        for i in range(n):
-            v = float(a_inst[i])
-            if v >= cur:
-                cur = cur + alpha_on * (v - cur)
-            else:
-                cur = cur + alpha_rec * (v - cur)
-            env_s[i] = cur
+        env_s = _attack_release(a_inst, env_last, alpha_on, alpha_rec)
+        env_last = float(env_s[-1])
         # Turn-on spike bleed: diode only clamps once carrier state `env_s` catches up to `a_inst`
         a_eff = env_s
         spike_mask = (a_inst > 1.25 * v_lim) & (env_s < 0.72 * a_inst)
@@ -266,6 +299,7 @@ def apply_pin_limiter(
         "limiter_compression_db_max": float(np.max(comp_db)),
         "limiter_am_pm_deg_max": float(np.max(am_pm_deg)),
         "limiter_spike_bleed_samples": spike_count,
+        "limiter_envelope_sqrt_w": env_last,
     }
 
 
@@ -281,17 +315,17 @@ def apply_wideband_lna_with_oob(
     noise_temp_k: float = 290.0,
     noise_figure_db: float = 5.0,
     seed: int = 0,
+    start_sample: int = 0,
 ) -> tuple[np.ndarray, dict[str, float]]:
     """Apply wideband LNA gain, tanh AM-AM/AM-PM, and exact OOB small-signal cross-compression.
 
-    When ``oob_amp_w`` is zero/None, reduces identically to the legacy ``ReceiverChain._apply_lna``
-    operator so existing tests stay bit-for-bit unchanged.
+    ``lna_p1db_dbm`` and ``lna_iip2_dbm`` are input powers; the tanh curve puts IIP3 9.0 dB above P1dB and the saturated
+    output 4.3 dB above the linear output at P1dB. ``start_sample`` is the absolute index of the first sample.
     """
     x = np.asarray(iq_w, dtype=np.complex128).reshape(-1)
     n = x.size
     g_lin = 10.0 ** (float(lna_gain_db) / 20.0)
-    p_out_sat_w = dbm_to_watts(float(lna_p1db_dbm) + float(lna_gain_db) + 1.0)
-    v_sat = math.sqrt(max(1e-24, p_out_sat_w))
+    v_sat = math.sqrt(max(1e-24, dbm_to_watts(float(lna_p1db_dbm) + float(lna_gain_db)))) / _TANH_P1DB_DRIVE
     v_in = x * g_lin
 
     has_oob = oob_amp_w is not None and oob_amp_w.size == n and bool(np.any(oob_amp_w > 0.0))
@@ -308,8 +342,7 @@ def apply_wideband_lna_with_oob(
             am_pm_deg_max = 0.0
         out = np.where(mag > 0.0, v_in * factor, 0.0 + 0.0j)
         if lna_iip2_dbm is not None:
-            v_iip2_out = math.sqrt(max(1e-24, dbm_to_watts(float(lna_iip2_dbm) + float(lna_gain_db))))
-            out = out + (out.real * out.real + out.imag * out.imag) / max(v_iip2_out, 1e-12) * (0.25 + 0.0j)
+            out = out + _iip2_product(out, lna_iip2_dbm, lna_gain_db)
         gain_ratio = np.where(mag > 1e-18, comp_mag / safe_mag, 1.0)
         comp_db = -20.0 * np.log10(np.maximum(gain_ratio, 1e-12))
         return out, {
@@ -332,18 +365,16 @@ def apply_wideband_lna_with_oob(
     g_eff = oob_frac * g_ss + (1.0 - oob_frac) * g_circ
     out = v_in * g_eff
 
-    # Broadband cross-modulation / IMD3 splatter proportional to (v_oob / v_sat)^4 during strong hits
+    # Broadband splatter while a burst drives the LNA; its level (1.8 drive^2.5 times the thermal noise) is an empirical choice
     drive = np.clip(v_oob / v_sat, 0.0, 4.0)
     if bool(np.any(drive > 0.2)):
         n_w = thermal_noise_power_watts(max(float(fs_hz), 1.0), temp_k=noise_temp_k, noise_figure_db=noise_figure_db)
         sigma_imd = math.sqrt(0.5 * n_w) * g_lin * (1.8 * np.power(drive, 2.5))
-        rng = np.random.default_rng(derive_seed(int(seed), "lna_oob_imd3", n))
-        imd_n = sigma_imd * (rng.standard_normal(n) + 1j * rng.standard_normal(n))
-        out = out + imd_n
+        w = counter_draws(int(seed), "lna_oob_imd3", "", start_sample, n)
+        out = out + sigma_imd * (w[:, 0] + 1j * w[:, 1])
 
     if lna_iip2_dbm is not None:
-        v_iip2_out = math.sqrt(max(1e-24, dbm_to_watts(float(lna_iip2_dbm) + float(lna_gain_db))))
-        out = out + (out.real * out.real + out.imag * out.imag) / max(v_iip2_out, 1e-12) * (0.25 + 0.0j)
+        out = out + _iip2_product(out, lna_iip2_dbm, lna_gain_db)
 
     comp_db = -20.0 * np.log10(np.maximum(np.abs(g_eff), 1e-12))
     oob_comp_db = comp_db * (oob_frac > 0.5)

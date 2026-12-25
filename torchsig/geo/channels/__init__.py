@@ -23,8 +23,8 @@ if TYPE_CHECKING:
     from .base import EndpointPose as EndpointPose
     from .base import PathTable as PathTable
     from .base import SceneManifest as SceneManifest
-    from .geometric_rt import GeometricRTChannelProvider as GeometricRTChannelProvider
     from .geometric_rt import INTERACTION_DIFFUSE as INTERACTION_DIFFUSE
+    from .geometric_rt import GeometricRTChannelProvider as GeometricRTChannelProvider
     from .geometric_rt import resolve_rt_provider as resolve_rt_provider
     from .materials import BUILDING_STYLES as BUILDING_STYLES
     from .materials import ITU_MATERIALS as ITU_MATERIALS

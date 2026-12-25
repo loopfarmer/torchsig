@@ -110,7 +110,7 @@ ITU_MATERIALS: dict[str, RadioMaterialSpec] = {
     "corrugated_steel": RadioMaterialSpec(
         "corrugated_steel", a=1.0, b=0.0, c=2.0e6, d=0.0, default_thickness_m=0.015, scattering_coefficient=0.35
     ),
-    "ceiling_board": RadioMaterialSpec("ceiling_board", a=1.50, b=0.0, c=0.0005, d=1.1634, default_thickness_m=0.02),
+    "ceiling_board": RadioMaterialSpec("ceiling_board", a=1.48, b=0.0, c=0.0011, d=1.0750, default_thickness_m=0.02),
     "floorboard": RadioMaterialSpec("floorboard", a=3.66, b=0.0, c=0.0044, d=1.3515, default_thickness_m=0.03),
 }
 

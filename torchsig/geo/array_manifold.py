@@ -12,16 +12,25 @@ A plane wave arriving FROM unit direction ``u`` reaches array element ``r_m`` at
 
 relative to ``r_origin``. Applying true-time-delay in baseband gives exact frequency-dependent
 phase shift ``exp(-j 2 pi (fc + f_bb) tau_m)`` across the entire instantaneous bandwidth.
+
+A waveform handed to a renderer starts at its first sample and ends at its last: what a delay moves out of the window is
+lost and what it uncovers is silent. Multi-site renderers scale each path by free-space loss relative to a stated reference.
 """
 
+# ruff: noqa: PLR2004 - array shapes and guards against division by zero
 from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING
 
 import numpy as np
 from scipy import fft as scipy_fft
+
+from torchsig.geo.channels.renderer import StatefulFractionalDelayLine
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
 
 C_MPS = 299_792_458.0
 
@@ -43,6 +52,7 @@ class WidebandArrayManifold:
     origin_enu_m: np.ndarray = field(default_factory=lambda: np.zeros(3, dtype=np.float64))
 
     def __post_init__(self) -> None:
+        """Validate the element array and store float64 copies."""
         pts = np.asarray(self.elements_enu_m, dtype=np.float64)
         if pts.ndim != 2 or pts.shape[1] != 3:
             raise ValueError(f"elements_enu_m must have shape (M, 3), got {pts.shape}")
@@ -52,10 +62,12 @@ class WidebandArrayManifold:
 
     @property
     def n_elements(self) -> int:
+        """Number of elements."""
         return int(self.elements_enu_m.shape[0])
 
     @property
     def max_baseline_m(self) -> float:
+        """Largest distance between two elements [m]."""
         if self.n_elements < 2:
             return 0.0
         diff = self.elements_enu_m[:, None, :] - self.elements_enu_m[None, :, :]
@@ -67,7 +79,7 @@ class WidebandArrayManifold:
         baseline_m: float = 0.8128,
         yaw_deg: float = 0.0,
         origin_enu_m: Sequence[float] = (0.0, 0.0, 0.0),
-    ) -> "WidebandArrayManifold":
+    ) -> WidebandArrayManifold:
         """Two-element wideband interferometer with 32-inch (0.8128 m) default baseline.
 
         With ``yaw_deg=0``, elements lie symmetrically along East-West (+x / -x) so boresight
@@ -89,7 +101,7 @@ class WidebandArrayManifold:
         n_elements: int = 12,
         radius_m: float = 0.85,
         origin_enu_m: Sequence[float] = (0.0, 0.0, 0.0),
-    ) -> "WidebandArrayManifold":
+    ) -> WidebandArrayManifold:
         """Uniform Circular Array in the horizontal ENU plane."""
         m = int(n_elements)
         if m < 3:
@@ -109,7 +121,7 @@ class WidebandArrayManifold:
         spacing_m: float = 0.25,
         yaw_deg: float = 0.0,
         origin_enu_m: Sequence[float] = (0.0, 0.0, 0.0),
-    ) -> "WidebandArrayManifold":
+    ) -> WidebandArrayManifold:
         """Uniform Linear Array centered at origin."""
         m = int(n_elements)
         if m < 2:
@@ -148,8 +160,8 @@ def make_bandlimited_tx_iq(
     rng = np.random.default_rng(int(seed))
     bw = min(max(float(bw_hz), 1.0), 0.96 * float(fs_hz))
     if kind == "qpsk":
-        sps = max(2, int(round(float(fs_hz) / bw)))
-        n_sym = int(math.ceil(n / sps)) + 8
+        sps = max(2, round(float(fs_hz) / bw))
+        n_sym = math.ceil(n / sps) + 8
         const = np.array([1 + 1j, 1 - 1j, -1 + 1j, -1 - 1j], dtype=np.complex128) / math.sqrt(2.0)
         syms = const[rng.integers(0, 4, size=n_sym)]
         up = np.zeros(n_sym * sps, dtype=np.complex128)
@@ -193,9 +205,26 @@ class CoaxDispersionModel:
     ref_freq_hz: float = 5.0e9
 
     def delay_s(self, freq_hz: float | np.ndarray) -> np.ndarray:
+        """Cable delay [s] at the RF frequency ``freq_hz``."""
         f = np.maximum(np.asarray(freq_hz, dtype=np.float64), 1.0)
         df_ghz = (f - self.ref_freq_hz) / 1.0e9
         return self.delay_bias_s + self.skin_coeff_s_sqrt_hz / np.sqrt(f) + self.quad_disp_s_per_ghz2 * (df_ghz ** 2)
+
+
+def _apply_delays(x: np.ndarray, fs_hz: float, fc_hz: float, tau_s: np.ndarray, dispersion: Sequence[CoaxDispersionModel | None] | None = None) -> np.ndarray:
+    """``x`` delayed by each ``tau_s`` at the RF frequencies around ``fc_hz``: ``(len(tau_s), x.size)``, without wrap-around."""
+    pad = math.ceil(float(np.max(np.abs(tau_s), initial=0.0)) * fs_hz) + 64  # 64 for the tails of the fractional delay
+    if dispersion is not None:
+        edges = fc_hz + 0.5 * fs_hz * np.linspace(-1.0, 1.0, 9)
+        pad += math.ceil(max((float(np.max(np.abs(d.delay_s(edges)))) for d in dispersion if d is not None), default=0.0) * fs_hz)
+    n_fft = scipy_fft.next_fast_len(x.size + 2 * pad)
+    f_abs = fc_hz + scipy_fft.fftfreq(n_fft, d=1.0 / fs_hz)
+    tau = np.repeat(np.asarray(tau_s, dtype=np.float64)[:, None], n_fft, axis=1)
+    for i, model in enumerate(dispersion or ()):
+        if model is not None:
+            tau[i] += model.delay_s(f_abs)
+    # A negative delay moves samples in front of index 0, i.e. to the end of the padded block, which the slice drops
+    return scipy_fft.ifft(scipy_fft.fft(x, n_fft) * np.exp(-2j * math.pi * f_abs * tau), axis=-1)[:, : x.size]
 
 
 def render_wideband_array_iq(
@@ -206,9 +235,9 @@ def render_wideband_array_iq(
     az_deg: float,
     el_deg: float = 0.0,
     *,
-    snr_db: Optional[float] = 15.0,
-    coax_bias_s: Optional[Sequence[float]] = None,
-    coax_dispersion: Optional[Sequence[Optional[CoaxDispersionModel]]] = None,
+    snr_db: float | None = 15.0,
+    coax_bias_s: Sequence[float] | None = None,
+    coax_dispersion: Sequence[CoaxDispersionModel | None] | None = None,
     seed: int = 0,
 ) -> np.ndarray:
     """Render exact wideband true-time-delay ``(M, N)`` complex64 array IQ.
@@ -226,20 +255,9 @@ def render_wideband_array_iq(
             raise ValueError(f"coax_bias_s length {cb.size} != n_elements {m}")
         tau_geom = tau_geom + cb
 
-    f_bb = scipy_fft.fftfreq(n, d=1.0 / float(fs_hz))
-    f_abs = float(fc_hz) + f_bb
-    tau_mat = np.repeat(tau_geom[:, None], n, axis=1)
-    if coax_dispersion is not None:
-        if len(coax_dispersion) != m:
-            raise ValueError(f"coax_dispersion length {len(coax_dispersion)} != n_elements {m}")
-        for i, dm in enumerate(coax_dispersion):
-            if dm is not None:
-                tau_mat[i] = tau_mat[i] + dm.delay_s(f_abs)
-
-    x_fft = scipy_fft.fft(x)
-    phases = -2j * math.pi * f_abs[None, :] * tau_mat
-    y_fft = x_fft[None, :] * np.exp(phases)
-    y = scipy_fft.ifft(y_fft, axis=-1)
+    if coax_dispersion is not None and len(coax_dispersion) != m:
+        raise ValueError(f"coax_dispersion length {len(coax_dispersion)} != n_elements {m}")
+    y = _apply_delays(x, float(fs_hz), float(fc_hz), tau_geom, coax_dispersion)
 
     if snr_db is not None and math.isfinite(float(snr_db)):
         rng = np.random.default_rng(int(seed))
@@ -259,13 +277,13 @@ def render_fhss_hopped_array_iq(
     az_deg: float,
     el_deg: float = 0.0,
     *,
-    snr_db: Optional[float] = 10.0,
-    coax_dispersion: Optional[Sequence[Optional[CoaxDispersionModel]]] = None,
+    snr_db: float | None = 10.0,
+    coax_dispersion: Sequence[CoaxDispersionModel | None] | None = None,
     seed: int = 0,
-) -> List[np.ndarray]:
+) -> list[np.ndarray]:
     """Render intra-band FHSS hopped wideband array captures across ``hop_freqs_hz``."""
-    out: List[np.ndarray] = []
-    for hi, (tx, fc) in enumerate(zip(tx_hops, hop_freqs_hz)):
+    out: list[np.ndarray] = []
+    for hi, (tx, fc) in enumerate(zip(tx_hops, hop_freqs_hz, strict=True)):
         out.append(
             render_wideband_array_iq(
                 tx,
@@ -290,13 +308,13 @@ def render_multiband_array_iq(
     az_deg: float,
     el_deg: float = 0.0,
     *,
-    snr_db: Optional[float] = 15.0,
-    coax_bias_s: Optional[Sequence[float]] = None,
+    snr_db: float | None = 15.0,
+    coax_bias_s: Sequence[float] | None = None,
     seed: int = 0,
-) -> List[np.ndarray]:
+) -> list[np.ndarray]:
     """Render synchronized multi-band/hopped wideband array IQ captures."""
-    out: List[np.ndarray] = []
-    for bi, (tx, fc) in enumerate(zip(tx_iq_per_band, fc_hz_per_band)):
+    out: list[np.ndarray] = []
+    for bi, (tx, fc) in enumerate(zip(tx_iq_per_band, fc_hz_per_band, strict=True)):
         out.append(
             render_wideband_array_iq(
                 tx,
@@ -346,19 +364,18 @@ class DriftingEmitterTwin:
         y_rms = max(float(np.sqrt(np.mean(np.abs(y) ** 2))), 1e-12)
         y = y / y_rms
 
-        # IQ gain/phase imbalance
+        # IQ gain imbalance, and carriers that are pi/2 - iq_phase_err_rad apart (error split evenly between the two rails)
+        half = 0.5 * self.iq_phase_err_rad
         re = y.real * (1.0 + 0.5 * self.iq_gain_imbalance)
         im = y.imag * (1.0 - 0.5 * self.iq_gain_imbalance)
-        y_iq = (re * math.cos(0.5 * self.iq_phase_err_rad) - im * math.sin(0.5 * self.iq_phase_err_rad)) + 1j * (
-            re * math.sin(0.5 * self.iq_phase_err_rad) + im * math.cos(0.5 * self.iq_phase_err_rad)
-        )
+        y_iq = (re * math.cos(half) + im * math.sin(half)) + 1j * (re * math.sin(half) + im * math.cos(half))
         # Slow thermal LO wander across frames + residual CFO across symbols
         sym_idx = np.arange(y_iq.size, dtype=np.float64)
         phase = float(frame_idx) * self.lo_drift_rad_per_frame + self.cfo_rad_per_sym * sym_idx
         return y_iq * np.exp(1j * phase)
 
 
-def make_constellation_symbols(n_symbols: int, mod: str = "16qam", *, seed: int = 0) -> Tuple[np.ndarray, np.ndarray]:
+def make_constellation_symbols(n_symbols: int, mod: str = "16qam", *, seed: int = 0) -> tuple[np.ndarray, np.ndarray]:
     """Generate normalized constellation symbols and their ideal alphabet."""
     rng = np.random.default_rng(int(seed))
     m = mod.lower()
@@ -394,14 +411,14 @@ def render_slow_boil_spoof_stream(
     snr_db: float = 20.0,
     mod: str = "16qam",
     seed: int = 0,
-) -> Dict[str, object]:
+) -> dict[str, object]:
     """Render legitimate thermal drift followed by a slow-boil PA/IQ interpolation attack."""
     rng = np.random.default_rng(int(seed))
     noise_std = math.sqrt((10.0 ** (-float(snr_db) / 10.0)) / 2.0)
     ibos_legit = np.linspace(float(ibo_start_db), float(ibo_end_db), int(n_legit_frames))
-    frames_iq: List[np.ndarray] = []
-    is_spoof: List[bool] = []
-    boil_alpha: List[float] = []
+    frames_iq: list[np.ndarray] = []
+    is_spoof: list[bool] = []
+    boil_alpha: list[float] = []
 
     for fi, ibo in enumerate(ibos_legit):
         tx, _ = make_constellation_symbols(syms_per_frame, mod=mod, seed=int(seed) + 23 * fi + 5)
@@ -450,13 +467,13 @@ def render_drifting_constellation_iq(
     snr_db: float = 20.0,
     mod: str = "16qam",
     seed: int = 0,
-) -> Dict[str, object]:
+) -> dict[str, object]:
     """Render a multi-frame stream of thermally drifting PA-distorted constellations."""
     rng = np.random.default_rng(int(seed))
     ibos = np.linspace(float(ibo_start_db), float(ibo_end_db), int(n_frames))
-    frames_iq: List[np.ndarray] = []
-    frames_tx: List[np.ndarray] = []
-    alphabet_ref: Optional[np.ndarray] = None
+    frames_iq: list[np.ndarray] = []
+    frames_tx: list[np.ndarray] = []
+    alphabet_ref: np.ndarray | None = None
     noise_std = math.sqrt((10.0 ** (-float(snr_db) / 10.0)) / 2.0)
 
     for fi, ibo in enumerate(ibos):
@@ -476,31 +493,20 @@ def render_drifting_constellation_iq(
     }
 
 
-def _fractional_sinc_resample(x: np.ndarray, t_src_idx: np.ndarray, half_tap: int = 8) -> np.ndarray:
-    """Windowed-sinc fractional delay sampler evaluating ``x(t_src_idx)`` accurately."""
-    n = int(x.size)
-    k = np.arange(-half_tap, half_tap + 1, dtype=np.float64)
-    # Chunk to bound temporary memory for long narrowband captures
-    out = np.zeros(t_src_idx.size, dtype=np.complex128)
-    chunk = 1024
-    # Hann-like Blackman window on sinc kernel
-    w_base = 2.0 * half_tap + 1.0
-    for s in range(0, t_src_idx.size, chunk):
-        e = min(s + chunk, t_src_idx.size)
-        ts = t_src_idx[s:e]
-        i0 = np.floor(ts).astype(np.int64)
-        frac = ts - i0  # in [0, 1)
-        idx = i0[:, None] + k[None, :].astype(np.int64)
-        d = k[None, :] - frac[:, None]
-        sinc_v = np.sinc(d)
-        win = 0.5 * (1.0 + np.cos(math.pi * np.clip(d / (half_tap + 0.5), -1.0, 1.0)))
-        kern = sinc_v * win
-        kern /= np.maximum(np.sum(kern, axis=1, keepdims=True), 1e-12)
-        valid = (idx >= 0) & (idx < n)
-        idx_c = np.clip(idx, 0, n - 1)
-        vals = np.where(valid, x[idx_c], 0.0j)
-        out[s:e] = np.sum(vals * kern, axis=1)
-    return out
+def _delay_varying(x: np.ndarray, fs_hz: float, dtau_s: np.ndarray, gain: np.ndarray) -> np.ndarray:
+    """``gain[n] * x(n / fs - dtau_s[n])`` with band-limited interpolation; ``dtau_s`` may be negative, ``x`` is 0 outside."""
+    line = StatefulFractionalDelayLine(fs_hz)
+    lead = max(0, math.ceil(-float(np.min(dtau_s)) * fs_hz))
+    shift = line.half + lead
+    delays = np.pad(dtau_s, (shift, 0), mode="edge") + lead / fs_hz
+    return line.apply_varying(np.pad(x, (0, shift)), delays, np.pad(gain, (shift, 0)))[shift:].astype(np.complex128)
+
+
+def _dpd_sites(site_positions_enu_m: np.ndarray) -> np.ndarray:
+    sites = np.asarray(site_positions_enu_m, dtype=np.float64)
+    if sites.ndim != 2 or sites.shape[1] != 3:
+        raise ValueError(f"site_positions_enu_m must be (M, 3), got {sites.shape}")
+    return sites
 
 
 def render_moving_dpd_multisite_iq(
@@ -511,55 +517,56 @@ def render_moving_dpd_multisite_iq(
     tx_pos0_enu_m: Sequence[float],
     tx_vel_mps: Sequence[float],
     *,
-    snr_db_per_site: Optional[Sequence[float] | float] = -6.0,
+    snr_db_per_site: Sequence[float] | float | None = -6.0,
     common_tx_clock_offset_s: float = 0.0,
     pad_samples: int = 0,
+    path_loss: bool = True,
     seed: int = 0,
-) -> Tuple[np.ndarray, Dict[str, object]]:
+) -> tuple[np.ndarray, dict[str, object]]:
     """Render synchronized moving-emitter IQ across ``M`` masts with exact range/Doppler.
 
     Each mast ``m`` observes the emitter moving as ``p(t) = p0 + v * t`` with instantaneous
     propagation delay ``tau_m(t) = ||p(t) - s_m|| / c + common_tx_clock_offset_s``.
     Relative to ``tau_ref = min_m tau_m(0)``, mast ``m`` receives:
 
-        r_m(t) = x(t - (tau_m(t) - tau_ref)) * exp(-j 2 pi fc * (tau_m(t) - tau_ref)) + w_m(t)
+        r_m(t) = a_m(t) * x(t - (tau_m(t) - tau_ref)) * exp(-j 2 pi fc * (tau_m(t) - tau_ref)) + w_m(t)
+
+    with free-space amplitude ``a_m(t) = r_ref / r_m(t)``, ``r_ref`` the range of the nearest mast at ``t = 0`` (``a_m = 1``
+    with ``path_loss=False``). ``snr_db_per_site`` is each mast's own SNR at ``t = 0``, so the noise scales with ``a_m(0)``.
 
     Returns ``(rx_iq, info)`` where ``rx_iq`` has shape ``(M, N)`` complex64.
     """
     x = np.asarray(tx_iq, dtype=np.complex128).ravel()
-    sites = np.asarray(site_positions_enu_m, dtype=np.float64)
-    if sites.ndim != 2 or sites.shape[1] != 3:
-        raise ValueError(f"site_positions_enu_m must be (M, 3), got {sites.shape}")
+    sites = _dpd_sites(site_positions_enu_m)
     p0 = np.asarray(tx_pos0_enu_m, dtype=np.float64).reshape(3)
     vel = np.asarray(tx_vel_mps, dtype=np.float64).reshape(3)
     m = int(sites.shape[0])
     n = int(x.size) + int(pad_samples)
-    if pad_samples > 0:
-        x_pad = np.pad(x, (pad_samples // 2, pad_samples - pad_samples // 2))
-    else:
-        x_pad = x
+    x_pad = np.pad(x, (pad_samples // 2, pad_samples - pad_samples // 2)) if pad_samples > 0 else x
 
     t = np.arange(n, dtype=np.float64) / float(fs_hz)
     pos_t = p0[None, :] + t[:, None] * vel[None, :]  # (N, 3)
 
     # Instantaneous delays at each mast
     taus = np.zeros((m, n), dtype=np.float64)
+    ranges = np.zeros((m, n), dtype=np.float64)
     dopplers_hz = np.zeros(m, dtype=np.float64)
     for i in range(m):
         diff = pos_t - sites[i][None, :]
-        rng_t = np.linalg.norm(diff, axis=1)
-        taus[i] = rng_t / C_MPS + float(common_tx_clock_offset_s)
+        ranges[i] = np.maximum(np.linalg.norm(diff, axis=1), 1e-6)
+        taus[i] = ranges[i] / C_MPS + float(common_tx_clock_offset_s)
         d0 = p0 - sites[i]
         r0 = max(float(np.linalg.norm(d0)), 1e-6)
         # Positive radial velocity (moving away) => increasing delay => negative carrier Doppler
         dopplers_hz[i] = -float(fc_hz) * float(np.dot(d0, vel)) / (r0 * C_MPS)
 
     tau_ref = float(np.min(taus[:, 0]))
+    amps = float(np.min(ranges[:, 0])) / ranges if path_loss else np.ones((m, n))
     rx = np.zeros((m, n), dtype=np.complex128)
     rng = np.random.default_rng(int(seed))
 
     if snr_db_per_site is None:
-        snr_list: Optional[List[float]] = None
+        snr_list: list[float] | None = None
     elif np.ndim(snr_db_per_site) == 0:
         snr_list = [float(snr_db_per_site)] * m
     else:
@@ -570,22 +577,20 @@ def render_moving_dpd_multisite_iq(
     sig_pow = max(float(np.mean(np.abs(x_pad) ** 2)), 1e-18)
     for i in range(m):
         dtau = taus[i] - tau_ref
-        t_src_idx = (t - dtau) * float(fs_hz)
-        env = _fractional_sinc_resample(x_pad, t_src_idx, half_tap=8)
         # Exact time-varying carrier Doppler phase exp(-j 2 pi fc dtau(t))
-        carr = np.exp(-2j * math.pi * float(fc_hz) * dtau)
-        yi = env * carr
+        yi = _delay_varying(x_pad, float(fs_hz), dtau, amps[i] * np.exp(-2j * math.pi * float(fc_hz) * dtau))
         if snr_list is not None and math.isfinite(snr_list[i]):
-            n_std = math.sqrt(sig_pow / (10.0 ** (snr_list[i] / 10.0)) / 2.0)
+            n_std = float(amps[i, 0]) * math.sqrt(sig_pow / (10.0 ** (snr_list[i] / 10.0)) / 2.0)
             yi = yi + n_std * (rng.standard_normal(n) + 1j * rng.standard_normal(n))
         rx[i] = yi
 
-    info: Dict[str, object] = {
+    info: dict[str, object] = {
         "tau0_s": taus[:, 0].copy(),
         "delta_tau0_s": (taus[:, 0] - taus[0, 0]).copy(),
         "doppler_hz": dopplers_hz,
         "delta_doppler_hz": (dopplers_hz - dopplers_hz[0]).copy(),
         "tau_ref_s": tau_ref,
+        "rel_amplitude": amps[:, 0].copy(),
     }
     return rx.astype(np.complex64), info
 
@@ -608,24 +613,27 @@ def render_multi_emitter_moving_dpd_iq(
     fc_hz: float,
     site_positions_enu_m: np.ndarray,
     *,
-    snr_db_ref: Optional[float] = -6.0,
-    mast_clock_err_s: Optional[Sequence[float]] = None,
-    mast_cfo_hz: Optional[Sequence[float]] = None,
-    blocker_snr_db: Optional[float] = None,
+    snr_db_ref: float | None = -6.0,
+    mast_clock_err_s: Sequence[float] | None = None,
+    mast_cfo_hz: Sequence[float] | None = None,
+    blocker_snr_db: float | None = None,
     blocker_freq_hz: float = 0.0,
+    path_loss: bool = True,
     seed: int = 0,
-) -> Tuple[np.ndarray, Dict[str, object]]:
+) -> tuple[np.ndarray, dict[str, object]]:
     """Superpose multiple independent moving emitters across ``M`` synchronized masts.
 
     Applies exact per-emitter instantaneous delay ``tau_{k,m}(t) = ||p_k(t) - s_m|| / c``,
     carrier Doppler ``exp(-j 2 pi fc dtau_{k,m}(t))``, optional per-mast clock error,
-    per-mast CFO, narrowband blocker interference, and AWGN referenced to emitter 0 power.
+    per-mast CFO, narrowband blocker interference, and AWGN.
+
+    Each path has the free-space amplitude ``r_ref / r_{k,m}(t)``, with ``r_ref`` the range from emitter 0 to its nearest mast
+    at ``t = 0`` (1 with ``path_loss=False``); ``power_db`` is therefore a transmitted power. ``snr_db_ref`` and
+    ``blocker_snr_db`` refer to emitter 0 at that mast, and the noise level is the same at every mast.
     """
     if len(emitters) == 0:
         raise ValueError("emitters must be non-empty")
-    sites = np.asarray(site_positions_enu_m, dtype=np.float64)
-    if sites.ndim != 2 or sites.shape[1] != 3:
-        raise ValueError(f"site_positions_enu_m must be (M, 3), got {sites.shape}")
+    sites = _dpd_sites(site_positions_enu_m)
     m = int(sites.shape[0])
     n = int(np.asarray(emitters[0].tx_iq).size)
     t = np.arange(n, dtype=np.float64) / float(fs_hz)
@@ -645,10 +653,11 @@ def render_multi_emitter_moving_dpd_iq(
 
     # Common reference delay anchored at emitter 0 t=0 for compact baseband alignment
     p0_ref = np.asarray(emitters[0].pos0_enu_m, dtype=np.float64).reshape(3)
-    tau_ref = float(np.min(np.linalg.norm(p0_ref[None, :] - sites, axis=1) / C_MPS))
+    r_ref = max(float(np.min(np.linalg.norm(p0_ref - sites, axis=1))), 1e-6)
+    tau_ref = r_ref / C_MPS
 
     rx = np.zeros((m, n), dtype=np.complex128)
-    emitter_info: List[Dict[str, object]] = []
+    emitter_info: list[dict[str, object]] = []
     ref_pow = 0.0
 
     for k_idx, em in enumerate(emitters):
@@ -666,15 +675,16 @@ def render_multi_emitter_moving_dpd_iq(
 
         taus0 = np.zeros(m, dtype=np.float64)
         dops = np.zeros(m, dtype=np.float64)
+        rel_amp = np.ones(m, dtype=np.float64)
         for i in range(m):
             diff = pos_t - sites[i][None, :]
-            rng_t = np.linalg.norm(diff, axis=1)
+            rng_t = np.maximum(np.linalg.norm(diff, axis=1), 1e-6)
             tau_i = rng_t / C_MPS + float(em.tx_clock_offset_s) + float(clk_err[i])
             taus0[i] = tau_i[0]
             dtau = tau_i - tau_ref
-            env = _fractional_sinc_resample(xs, (t - dtau) * float(fs_hz), half_tap=8)
-            carr = np.exp(-2j * math.pi * float(fc_hz) * dtau)
-            rx[i] += env * carr
+            a_t = r_ref / rng_t if path_loss else np.ones(n)
+            rel_amp[i] = a_t[0]
+            rx[i] += _delay_varying(xs, float(fs_hz), dtau, a_t * np.exp(-2j * math.pi * float(fc_hz) * dtau))
 
             d0 = p0 - sites[i]
             r0 = max(float(np.linalg.norm(d0)), 1e-6)
@@ -687,6 +697,7 @@ def render_multi_emitter_moving_dpd_iq(
                 "delta_tau0_s": (taus0 - taus0[0]).copy(),
                 "doppler_hz": dops,
                 "delta_doppler_hz": (dops - dops[0]).copy(),
+                "rel_amplitude": rel_amp,
             }
         )
 
@@ -739,34 +750,38 @@ def render_multipath_multisite_array_iq(
     *,
     array_baseline_m: float = 0.8128,
     array_yaw_deg: float = 0.0,
-    snr_db: Optional[float] = 10.0,
+    snr_db: float | None = 10.0,
     common_tx_clock_offset_s: float = 0.0,
-    multipath_by_site: Optional[Dict[int, Sequence[MultipathTapSpec]]] = None,
-    extra_bands: Optional[Sequence[Tuple[np.ndarray, float]]] = None,
+    multipath_by_site: dict[int, Sequence[MultipathTapSpec]] | None = None,
+    extra_bands: Sequence[tuple[np.ndarray, float]] | None = None,
+    path_loss: bool = True,
     seed: int = 0,
-) -> Tuple[List[np.ndarray], Dict[str, object]]:
+) -> tuple[list[np.ndarray], dict[str, object]]:
     """Render synchronized 2-element wideband array IQ at ``M`` masts with LOS + specular NLOS taps.
 
     Returns ``(rx_arrays_per_band, info)`` where each entry of ``rx_arrays_per_band`` has shape
     ``(M, 2, N)`` complex64, containing exact geometric propagation delay, carrier Doppler,
     intra-array true-time-delay phase slope, and optional LOS-blocked specular bounce taps.
+
+    Mast ``m`` receives the direct path with free-space amplitude ``r_ref / r_m``, ``r_ref`` being the nearest mast's range
+    (1 with ``path_loss=False``); taps are relative to that. ``snr_db`` is the SNR of the direct path at the nearest mast and
+    the noise level is the same everywhere. Doppler is constant over the block and the same for all taps of a mast.
     """
-    sites = np.asarray(site_positions_enu_m, dtype=np.float64)
-    if sites.ndim != 2 or sites.shape[1] != 3:
-        raise ValueError(f"site_positions_enu_m must be (M, 3), got {sites.shape}")
+    sites = _dpd_sites(site_positions_enu_m)
     p0 = np.asarray(tx_pos0_enu_m, dtype=np.float64).reshape(3)
     vel = np.asarray(tx_vel_mps, dtype=np.float64).reshape(3)
     m = int(sites.shape[0])
-    bands: List[Tuple[np.ndarray, float]] = [(np.asarray(tx_iq, dtype=np.complex128).ravel(), float(fc_hz))]
+    bands: list[tuple[np.ndarray, float]] = [(np.asarray(tx_iq, dtype=np.complex128).ravel(), float(fc_hz))]
     if extra_bands:
         for txb, fcb in extra_bands:
             bands.append((np.asarray(txb, dtype=np.complex128).ravel(), float(fcb)))
 
     manifold = WidebandArrayManifold.dual_32in(baseline_m=array_baseline_m, yaw_deg=array_yaw_deg)
-    tau_ref = float(np.min(np.linalg.norm(p0[None, :] - sites, axis=1) / C_MPS))
+    r_ref = max(float(np.min(np.linalg.norm(p0 - sites, axis=1))), 1e-6)
+    tau_ref = r_ref / C_MPS
     mp_map = multipath_by_site or {}
 
-    rx_per_band: List[np.ndarray] = []
+    rx_per_band: list[np.ndarray] = []
     true_az_deg = np.zeros(m, dtype=np.float64)
     true_el_deg = np.zeros(m, dtype=np.float64)
     true_rng_m = np.zeros(m, dtype=np.float64)
@@ -784,8 +799,6 @@ def render_multipath_multisite_array_iq(
     for bi, (x_b, fc_b) in enumerate(bands):
         n = int(x_b.size)
         t = np.arange(n, dtype=np.float64) / float(fs_hz)
-        f_bb = scipy_fft.fftfreq(n, d=1.0 / float(fs_hz))
-        f_abs = fc_b + f_bb
         arr_b = np.zeros((m, 2, n), dtype=np.complex128)
         rng = np.random.default_rng(int(seed) + 313 * bi)
         sig_pow = max(float(np.mean(np.abs(x_b) ** 2)), 1e-18)
@@ -798,23 +811,13 @@ def render_multipath_multisite_array_iq(
             tau_los = r_i / C_MPS + float(common_tx_clock_offset_s) - tau_ref
             # Carrier Doppler shift on this band
             fd_i = -fc_b * float(np.dot(d_i, vel)) / (r_i * C_MPS)
-            x_spec = scipy_fft.fft(x_b)
-            dop_vec = np.exp(2j * math.pi * fd_i * t)
+            dop_vec = (r_ref / r_i if path_loss else 1.0) * np.exp(2j * math.pi * fd_i * t)
 
             if not los_blocked:
-                el_delays = manifold.arrival_delays_s(float(true_az_deg[i]), float(true_el_deg[i]))
-                for e_idx in range(2):
-                    tau_e = tau_los + float(el_delays[e_idx])
-                    y_e = scipy_fft.ifft(x_spec * np.exp(-2j * math.pi * f_abs * tau_e)) * dop_vec
-                    arr_b[i, e_idx] += y_e
-
+                arr_b[i] += _apply_delays(x_b, float(fs_hz), fc_b, tau_los + manifold.arrival_delays_s(float(true_az_deg[i]), float(true_el_deg[i]))) * dop_vec
             for tp in taps:
-                el_delays = manifold.arrival_delays_s(float(tp.az_deg), float(tp.el_deg))
-                amp_ph = float(tp.rel_amp) * np.exp(1j * float(tp.phase_rad))
-                for e_idx in range(2):
-                    tau_e = tau_los + float(tp.excess_delay_s) + float(el_delays[e_idx])
-                    y_e = scipy_fft.ifft(x_spec * np.exp(-2j * math.pi * f_abs * tau_e)) * dop_vec
-                    arr_b[i, e_idx] += amp_ph * y_e
+                tau_e = tau_los + float(tp.excess_delay_s) + manifold.arrival_delays_s(float(tp.az_deg), float(tp.el_deg))
+                arr_b[i] += float(tp.rel_amp) * np.exp(1j * float(tp.phase_rad)) * _apply_delays(x_b, float(fs_hz), fc_b, tau_e) * dop_vec
 
             if snr_db is not None and math.isfinite(float(snr_db)):
                 n_std = math.sqrt(sig_pow / (10.0 ** (float(snr_db) / 10.0)) / 2.0)
@@ -822,12 +825,13 @@ def render_multipath_multisite_array_iq(
 
         rx_per_band.append(arr_b.astype(np.complex64))
 
-    info: Dict[str, object] = {
+    info: dict[str, object] = {
         "tau_ref_s": tau_ref,
         "true_rng_m": true_rng_m,
         "true_az_deg": true_az_deg,
         "true_el_deg": true_el_deg,
         "true_radial_vel_mps": true_dop_mps,
+        "rel_amplitude": r_ref / true_rng_m if path_loss else np.ones(m),
         "blocked_sites": sorted(i for i, tps in mp_map.items() if any(t.los_blocked for t in tps)),
     }
     return rx_per_band, info

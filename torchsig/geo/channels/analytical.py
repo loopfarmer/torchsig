@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from torchsig.geo.channels.base import C_LIGHT_MPS, EndpointPose, PathTable, SceneManifest
+from torchsig.geo.channels.geometric_rt import GeometricRTChannelProvider, _port_vector
 from torchsig.sessions.ledger import EffectKind, EffectLedger
 
 if TYPE_CHECKING:
@@ -16,10 +17,22 @@ if TYPE_CHECKING:
 
 __all__ = ["AnalyticalChannelProvider", "PlanarReflector"]
 
+_ISOLATION_DB = GeometricRTChannelProvider().cross_pol_isolation_db
+
+
+def _polarization_coupling(tx: str, rx: str) -> complex:
+    """Field coupling of two endpoints whose path keeps the ``(h, v)`` components, as on the direct path of ``geometric_rt``."""
+    if tx == rx:
+        return 1.0 + 0.0j
+    return complex(_port_vector(rx, _ISOLATION_DB).conj() @ _port_vector(tx, _ISOLATION_DB))
+
 
 @dataclass(frozen=True)
 class PlanarReflector:
-    """Ideal mirror plane in ENU coordinates for image-method specular reflections."""
+    """Infinite mirror plane in ENU coordinates; it reflects between endpoints on the same side and does not block others.
+
+    The scalar ``reflection_coeff`` applies to the TE and TM fields alike.
+    """
 
     axis: int  # 0=x, 1=y, 2=z
     coordinate_m: float
@@ -27,7 +40,13 @@ class PlanarReflector:
 
 
 class AnalyticalChannelProvider:
-    """Exact Friis free-space + optional planar image-method reflection channel provider."""
+    """Exact Friis free-space + optional planar image-method reflection channel provider.
+
+    Endpoint polarizations and their isolation (30 dB between orthogonal ones) are those of ``geometric_rt``. Equal TE and TM
+    reflection coefficients keep the ``(h, v)`` components at a floor, and at a wall for level paths, so a reflected path has the
+    coupling of the direct path. Real surfaces have unequal ones (a metal mirror reverses circular polarization), and tilted
+    paths off a wall rotate the field: use ``geometric_rt`` where that matters.
+    """
 
     provider_name = "analytical"
 
@@ -83,6 +102,7 @@ class AnalyticalChannelProvider:
             p_rx = np.asarray(rx.position_enu_m, dtype=np.float64)
             for t_i, tx in enumerate(transmitters):
                 p_tx = np.asarray(tx.position_enu_m, dtype=np.float64)
+                coupling = _polarization_coupling(tx.polarization, rx.polarization)
                 slot = 0
                 if self.include_los:
                     d = float(np.linalg.norm(p_tx - p_rx))
@@ -102,9 +122,11 @@ class AnalyticalChannelProvider:
                     amp_r = (lam / (4.0 * math.pi * max(1e-6, d_r))) * complex(refl.reflection_coeff)
                     delays[r_i, 0, t_i, 0, slot] = tau_r
                     coeffs[r_i, 0, t_i, 0, slot] = amp_r * np.exp(-1j * two_pi_fc * tau_r)
-                    valid[r_i, 0, t_i, 0, slot] = True
+                    valid[r_i, 0, t_i, 0, slot] = (p_tx[refl.axis] - refl.coordinate_m) * (p_rx[refl.axis] - refl.coordinate_m) > 0.0
                     interactions[0, r_i, 0, t_i, 0, slot] = 1
                     slot += 1
+                if coupling != 1.0:  # like polarizations keep every bit
+                    coeffs[r_i, 0, t_i, 0] *= coupling
 
         return PathTable(
             tx_ids=tuple(tx.entity_id for tx in transmitters),
@@ -118,4 +140,6 @@ class AnalyticalChannelProvider:
             backend=self.provider_name,
             includes_carrier_phase=True,
             cache_digest=scene.digest,
+            # Slots are fixed (LOS, then one per configured reflector), so the slot index IS the identity
+            path_ids=np.where(valid, np.arange(delays.shape[-1], dtype=np.int64), -1),
         )

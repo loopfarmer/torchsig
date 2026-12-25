@@ -197,3 +197,31 @@ def test_geo_dataset_physical_opt_in_and_duplicate_effect_rejection() -> None:
     assert s0["rx_id"] == "rx0"
     assert s1["rx_id"] == "rx1"
     assert s0["power_plane"] == PowerPlane.ADC_DBFS.value
+
+
+def test_geo_dataset_keeps_baseband_offsets_and_uses_the_receiver_carrier() -> None:
+    """``center_freq`` is already in the IQ: the receiver must neither shift by it again nor take it for the RF carrier."""
+
+    class Spy(AnalyticalChannelProvider):
+        carriers: list[float] = []
+
+        def solve(self, *args, carrier_hz, **kwargs):
+            self.carriers.append(carrier_hz)
+            return super().solve(*args, carrier_hz=carrier_hz, **kwargs)
+
+    meta = dict(TorchSigDefaults().default_dataset_metadata)
+    rate = float(meta["sample_rate"])
+    rf = 2.4e9 + 0.2371 * rate  # not a multiple of the sample rate, so a wrong shift cannot alias back to zero
+    tx = Transmitter(TorchSigIterableDataset(metadata=meta, signal_generators=["bpsk"], seed=5), GeoPoint(lat=35.0, lon=-140.0, alt=30.0), identifier="tx0")
+    rx = Receiver(GeoPoint(lat=35.0, lon=-140.0003, alt=1.5), sample_rate=rate, identifier="rx0")
+    chain = ReceiverChain(ReceiverConfig("rx", center_freq_hz=rf, sample_rate_hz=rate, seed=1))
+    out = next(iter(TorchSigGeoDataset(transmitters=[tx], receivers=[rx], channel_provider=Spy(), receiver_chain=chain, emitter_power_dbm=20.0, seed=5)))
+    assert Spy.carriers == [rf]
+    (part,) = out.component_signals
+
+    def centroid(iq):
+        p = np.abs(np.fft.fft(iq)) ** 2
+        p[p < 0.05 * p.max()] = 0.0
+        return float(np.angle(np.sum(p * np.exp(2j * np.pi * np.fft.fftfreq(p.size)))) / (2 * np.pi) * rate)
+
+    assert abs(centroid(out.data) - centroid(part.data)) < 0.01 * rate

@@ -868,13 +868,11 @@ class TorchSigGeoDataset(HierarchicalMetadataObject, IterableDataset):
 
         target_len = max((len(s.data) for s in tx_signals), default=1)
         carrier_hz = self.carrier_freq_hz
+        # ``center_freq`` normally is a baseband offset that the IQ already contains; only a value beyond the band is a carrier
+        rf_carriers = [float(s["center_freq"]) if "center_freq" in s.keys() and float(s["center_freq"]) > 0.5 * target_rate else None for s in tx_signals]  # noqa: SIM118
         if carrier_hz is None:
-            for s in tx_signals:
-                if "center_freq" in s.keys() and float(s["center_freq"]) > 0.0:  # noqa: SIM118
-                    carrier_hz = float(s["center_freq"])
-                    break
-            if carrier_hz is None:
-                carrier_hz = 2.4e9
+            fallback = 2.4e9 if self.receiver_chain is None else float(self.receiver_chain.config.center_freq_hz)
+            carrier_hz = next((f for f in rf_carriers if f is not None), fallback)
 
         path_table = (
             self.channel_provider.solve(scene, tx_poses, [rx_pose], carrier_hz=carrier_hz, epoch_s=float(frame_index))
@@ -887,7 +885,7 @@ class TorchSigGeoDataset(HierarchicalMetadataObject, IterableDataset):
         comp_freqs: dict[str, float] = {}
         processed_signals: list[Signal] = []
 
-        for tx, tx_sig in zip(connected_txs, tx_signals, strict=True):
+        for tx, tx_sig, rf_carrier in zip(connected_txs, tx_signals, rf_carriers, strict=True):
             iq = scale_iq_to_power_watts(tx_sig.data, conducted_w)
             if iq.size < target_len:
                 iq = np.pad(iq, (0, target_len - iq.size))
@@ -898,8 +896,8 @@ class TorchSigGeoDataset(HierarchicalMetadataObject, IterableDataset):
             tx_sig.data = iq.astype(np.complex64, copy=False)
             tx_sig["sample_rate"] = target_rate
             comp_map[tx.identifier] = tx_sig.data
-            if "center_freq" in tx_sig.keys():  # noqa: SIM118
-                comp_freqs[tx.identifier] = float(tx_sig["center_freq"])
+            if rf_carrier is not None:
+                comp_freqs[tx.identifier] = rf_carrier
             processed_signals.append(tx_sig)
 
         combined = Signal(data=None, component_signals=processed_signals)

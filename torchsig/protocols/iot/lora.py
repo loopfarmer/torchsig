@@ -433,7 +433,7 @@ def decode_lora_frame(
     ref_up = np.conj(base_down)
 
     env = np.abs(sig)
-    thr = max(float(np.max(env)) * 0.3, 1e-4)
+    thr = 0.3 * float(np.max(env))  # relative, so that IQ in physical units works too
     active = env > thr
     results: list[dict[str, Any]] = []
     idx = 0

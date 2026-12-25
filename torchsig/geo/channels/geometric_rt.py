@@ -4,33 +4,43 @@ Models:
   - Direct LOS with vectorized Moller-Trumbore triangle occlusion & AABB pre-filtering.
   - 1st- and optional 2nd-order finite-facet specular reflections with exact coplanar
     plane grouping (no split-quad double counting) and ITU-R P.2040-3 Fresnel TE/TM
-    complex reflection coefficients.
+    complex reflection coefficients applied to the 3D field vector.
   - Optional dielectric slab transmission through non-opaque walls (1-2 walls).
-  - ITU-R P.526 knife-edge diffraction over obstructing terrain ridge crests and
-    building rooftop / vertical corner edges.
+  - ITU-R P.526 Fresnel-integral diffraction at one edge, or at two edges in succession, of terrain
+    ridges and buildings. The direct path passes smoothly through the shadow boundary.
+
+Polarization: an endpoint is ``"H"``, ``"V"``, ``"+45"``, ``"-45"``, ``"RHCP"`` or ``"LHCP"`` in the basis
+``h = z x k / |z x k|``, ``v = k x h`` transverse to the propagation direction ``k`` (IEEE handedness, ``exp(+j w t)``).
+Antennas have the same polarization in every direction. Diffraction and point scatterers keep the ``(h, v)``
+components unchanged; walls are treated as a half space for reflection and as a slab for transmission.
 
 Produces immutable 5D :class:`PathTable` tensors matching :class:`SionnaRTChannelProvider`
 conventions (absolute un-normalized ``delay_s``, complex ``coeff`` with carrier phase
 ``exp(-j * 2 * pi * carrier_hz * delay_s)``, ``valid`` mask, and ``interactions``).
 """
 
+# ruff: noqa: PLR2004 - tolerances and geometric cut-offs are explained where they are used
 from __future__ import annotations
 
 import cmath
 import hashlib
+import importlib.util
 import json
 import math
+import warnings
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
+from scipy.special import erfc, fresnel
 
 from torchsig.geo.channels.atmosphere import (
     TroposphereConfig,
+    gaseous_and_rain_attenuation_db_per_km,
     rayleigh_roughness_factor,
-    total_atmospheric_loss_db,
 )
 from torchsig.geo.channels.base import C_LIGHT_MPS, EndpointPose, PathTable, SceneManifest
+from torchsig.geo.channels.sionna_rt import SionnaRTChannelProvider
 from torchsig.sessions.ledger import EffectKind, EffectLedger
 
 if TYPE_CHECKING:
@@ -57,6 +67,28 @@ INTERACTION_SPECULAR_1 = 1
 INTERACTION_DIFFRACTION = 2
 INTERACTION_TRANSMISSION = 3
 INTERACTION_SPECULAR_2 = 4
+
+_R2 = math.sqrt(0.5)
+# name -> (h, v) of the wanted polarization, (h, v) of the orthogonal one, tilt from horizontal for ITU-R P.838 (45 = circular)
+_POLARIZATIONS: dict[str, tuple[tuple[complex, complex], tuple[complex, complex], float]] = {
+    "H": ((1.0, 0.0), (0.0, 1.0), 0.0),
+    "V": ((0.0, 1.0), (1.0, 0.0), 90.0),
+    "+45": ((_R2, _R2), (_R2, -_R2), 45.0),
+    "-45": ((_R2, -_R2), (_R2, _R2), 45.0),
+    "RHCP": ((_R2, -1j * _R2), (_R2, 1j * _R2), 45.0),
+    "LHCP": ((_R2, 1j * _R2), (_R2, -1j * _R2), 45.0),
+}
+# The direct path keeps the interference of an edge below it until the edge is this many v units clear of the ray:
+# full effect up to the first value, none beyond the second (the edge wave is then 13-17 dB down)
+_LIT_TAPER_NU = (2.0, 3.0)
+# An edge only diffracts if its two faces bend by more than this (length of the sum of the unit vectors into them);
+# seams of flat walls do not. A gentler crest of the terrain counts once each endpoint has lost sight of the face on the far side
+_MIN_EDGE_BEND = 0.1
+_MIN_CREST_BEND = 1e-3
+_NUDGE_M = 0.05  # visibility is tested this far off an edge so that the faces which meet there are no obstacle
+_MIN_EDGE_DISTANCE_M = 0.5  # edges closer than this to an endpoint are ignored (the knife-edge formula needs a far edge)
+_MAX_TESTED_EDGES = 48  # visibility tests per link, in order of increasing detour
+_MAX_PAIRED_EDGES = 8  # edges per side tried for a two-edge path
 
 
 @dataclass
@@ -94,6 +126,8 @@ class _TriangleMeshCache:
     edge_b: np.ndarray  # (E, 3)
     edge_obj_id: np.ndarray  # (E,) int32
     edge_is_terrain: np.ndarray  # (E,) bool
+    edge_in1: np.ndarray  # (E, 3) unit vector from the edge into its first face
+    edge_in2: np.ndarray  # (E, 3) unit vector from the edge into its second face (= edge_in1 for a free edge)
     # Optional 2D uniform spatial grid accelerator (active when n_tri >= 128)
     grid_res: int = 0
     grid_xy_min: np.ndarray | None = None
@@ -128,7 +162,7 @@ def _compile_scene_mesh(scene: SceneManifest) -> _TriangleMeshCache:
     pid_l: list[int] = []
     oid_l: list[int] = []
     terr_l: list[bool] = []
-    edge_map: dict[tuple[tuple[int, int, int], tuple[int, int, int], int], tuple[np.ndarray, np.ndarray, int, bool]] = {}
+    edge_map: dict[tuple[tuple[int, int, int], tuple[int, int, int], int], tuple[np.ndarray, np.ndarray, int, bool, list[tuple[np.ndarray, int]]]] = {}
 
     plane_groups: dict[tuple[int, int, int, int], int] = {}
     grp_meta: list[tuple[np.ndarray, float, float, float, float]] = []
@@ -180,11 +214,18 @@ def _compile_scene_mesh(scene: SceneManifest) -> _TriangleMeshCache:
             oid_l.append(obj_i)
             terr_l.append(is_terrain)
 
-            for p_x, p_y in ((a, b), (b, c), (c, a)):
+            for p_x, p_y, p_z in ((a, b, c), (b, c, a), (c, a, b)):
                 qx, qy = _qpt(p_x), _qpt(p_y)
+                if qx == qy:
+                    continue
                 ek = (qx, qy, obj_i) if qx <= qy else (qy, qx, obj_i)
-                if ek not in edge_map:
-                    edge_map[ek] = (p_x, p_y, obj_i, is_terrain)
+                along = p_y - p_x
+                inward = (p_z - p_x) - (float(np.dot(p_z - p_x, along)) / float(np.dot(along, along))) * along
+                face = (inward / float(np.linalg.norm(inward)), gid)
+                if ek in edge_map:
+                    edge_map[ek][4].append(face)
+                else:
+                    edge_map[ek] = (p_x, p_y, obj_i, is_terrain, [face])
 
     if not v0_l:
         empty3 = np.zeros((0, 3), dtype=np.float64)
@@ -199,6 +240,7 @@ def _compile_scene_mesh(scene: SceneManifest) -> _TriangleMeshCache:
             grp_normal=empty3, grp_d=empty1, grp_eps_r=empty1, grp_sigma=empty1, grp_thickness=empty1,
             grp_tri_indices=[], grp_aabb_min=empty3, grp_aabb_max=empty3, grp_area=empty1, grp_is_terrain=emptyb,
             edge_a=empty3, edge_b=empty3, edge_obj_id=emptyi, edge_is_terrain=emptyb,
+            edge_in1=empty3, edge_in2=empty3,
         )
 
     v0 = np.stack(v0_l, axis=0)
@@ -236,6 +278,8 @@ def _compile_scene_mesh(scene: SceneManifest) -> _TriangleMeshCache:
     edge_b = np.stack([ev[1] for ev in edge_vals], axis=0)
     edge_obj_id = np.asarray([ev[2] for ev in edge_vals], dtype=np.int32)
     edge_is_terrain = np.asarray([ev[3] for ev in edge_vals], dtype=bool)
+    edge_in1 = np.stack([ev[4][0][0] for ev in edge_vals], axis=0)
+    edge_in2 = np.stack([ev[4][-1][0] for ev in edge_vals], axis=0)
 
     # Build 2D spatial grid accelerator on large meshes (DEM terrains / big cities)
     grid_res = 0
@@ -243,7 +287,7 @@ def _compile_scene_mesh(scene: SceneManifest) -> _TriangleMeshCache:
     grid_xy_step: np.ndarray | None = None
     grid_cells: list[list[np.ndarray]] | None = None
     n_tri_tot = v0.shape[0]
-    if n_tri_tot >= 128:  # noqa: PLR2004
+    if n_tri_tot >= 128:
         grid_res = 24
         xy_min = np.min(aabb_min[:, :2], axis=0) - 1.0
         xy_max = np.max(aabb_max[:, :2], axis=0) + 1.0
@@ -295,6 +339,8 @@ def _compile_scene_mesh(scene: SceneManifest) -> _TriangleMeshCache:
         edge_b=edge_b,
         edge_obj_id=edge_obj_id,
         edge_is_terrain=edge_is_terrain,
+        edge_in1=edge_in1,
+        edge_in2=edge_in2,
         grid_res=grid_res,
         grid_xy_min=grid_xy_min,
         grid_xy_step=grid_xy_step,
@@ -307,26 +353,42 @@ def _complex_permittivity(eps_r: float, sigma: float, carrier_hz: float) -> comp
     return complex(float(eps_r), -float(sigma) / (omega * _EPS0))
 
 
-def _fresnel_reflection(
-    cos_theta: float,
-    eps_r: float,
-    sigma: float,
-    carrier_hz: float,
-    polarization: str = "H",
-) -> complex:
-    """Exact complex Fresnel reflection coefficient for TE (H) or TM (V) polarization."""
+def _fresnel_te_tm(cos_theta: float, eps_r: float, sigma: float, carrier_hz: float) -> tuple[complex, complex]:
+    """Half-space reflection coefficients ``(TE, TM)`` of ITU-R P.2040-3 eq. (31)-(32).
+
+    TE has the electric field perpendicular to the plane of incidence. TM refers to field directions ``s x k`` before
+    and after reflection, so both tend to -1 at grazing incidence and have opposite signs at normal incidence.
+    """
     ct = max(0.0, min(1.0, abs(float(cos_theta))))
     st2 = max(0.0, 1.0 - ct * ct)
     eps_c = _complex_permittivity(eps_r, sigma, carrier_hz)
     root = cmath.sqrt(eps_c - st2)
     r_te = (ct - root) / (ct + root) if abs(ct + root) > 1e-12 else -1.0 + 0.0j
     r_tm = (eps_c * ct - root) / (eps_c * ct + root) if abs(eps_c * ct + root) > 1e-12 else 1.0 + 0.0j
-    pol = str(polarization).upper()
-    if pol == "H":
-        return r_te
-    if pol == "V":
-        return r_tm
-    return 0.5 * (r_te + r_tm)
+    return r_te, r_tm
+
+
+def _fresnel_reflection(cos_theta: float, eps_r: float, sigma: float, carrier_hz: float, polarization: str = "H") -> complex:
+    """TE (``"H"``) or TM (``"V"``) reflection coefficient; the letters are those of a horizontal surface, not of a wall."""
+    r_te, r_tm = _fresnel_te_tm(cos_theta, eps_r, sigma, carrier_hz)
+    return {"H": r_te, "V": r_tm}[polarization]
+
+
+def _slab_te_tm(cos_theta: float, eps_r: float, sigma: float, thickness_m: float, carrier_hz: float) -> tuple[complex, complex]:
+    """Transmission coefficients ``(TE, TM)`` through a finite lossy slab between its two faces (ITU-R P.2040-3 eq. 43-44)."""
+    if sigma >= 1e3:  # Opaque metallic blocker
+        return 0.0 + 0.0j, 0.0 + 0.0j
+    ct = max(0.0, min(1.0, abs(float(cos_theta))))
+    root = cmath.sqrt(_complex_permittivity(eps_r, sigma, carrier_hz) - (1.0 - ct * ct))
+    if root.imag > 0.0:  # attenuate, not amplify, along exp(-j k0 root d)
+        root = -root
+    one_way = cmath.exp(-2j * math.pi * float(carrier_hz) / C_LIGHT_MPS * float(thickness_m) * root)
+    r_te, r_tm = _fresnel_te_tm(ct, eps_r, sigma, carrier_hz)
+    out = []
+    for r in (r_te, r_tm):
+        denom = 1.0 - (r * one_way) ** 2
+        out.append((1.0 - r * r) * one_way / denom if abs(denom) > 1e-12 else 0.0 + 0.0j)
+    return out[0], out[1]
 
 
 def _slab_transmission(
@@ -337,66 +399,91 @@ def _slab_transmission(
     carrier_hz: float,
     polarization: str = "H",
 ) -> complex:
-    """Complex transmission coefficient through a finite lossy dielectric slab (ITU-R P.2040-3)."""
-    if sigma >= 1e3:  # Opaque metallic blocker
-        return 0.0 + 0.0j
-    ct = max(0.05, min(1.0, abs(float(cos_theta))))
-    st2 = max(0.0, 1.0 - ct * ct)
-    eps_c = _complex_permittivity(eps_r, sigma, carrier_hz)
-    root = cmath.sqrt(eps_c - st2)
-    r_prime = _fresnel_reflection(ct, eps_r, sigma, carrier_hz, polarization=polarization)
-    # Complex propagation constant inside slab along normal component
-    k0 = 2.0 * math.pi * float(carrier_hz) / C_LIGHT_MPS
-    # Ensure negative imaginary part maps to attenuation exp(-j * k0 * root * d)
-    if root.imag > 0.0:
-        root = -root
-    q_exp = cmath.exp(-1j * k0 * float(thickness_m) * root)
-    denom = 1.0 - (r_prime * r_prime) * (q_exp * q_exp)
-    if abs(denom) < 1e-12:
-        return 0.0 + 0.0j
-    t_coeff = (1.0 - r_prime * r_prime) * q_exp / denom
-    # Clamp numerical overshoot on tiny thickness
-    if abs(t_coeff) > 1.0:
-        t_coeff /= abs(t_coeff)
-    return t_coeff
+    """TE (``"H"``) or TM (``"V"``) slab transmission coefficient, including the phase from face to face."""
+    t_te, t_tm = _slab_te_tm(cos_theta, eps_r, sigma, thickness_m, carrier_hz)
+    return {"H": t_te, "V": t_tm}[polarization]
+
+
+def _port_vector(polarization: str, isolation_db: float) -> np.ndarray:
+    """Complex ``(h, v)`` response of an antenna whose cross-polar coupling to a like antenna is ``-isolation_db``."""
+    name = str(polarization).strip().upper()
+    if name not in _POLARIZATIONS:
+        raise ValueError(f"Unknown polarization {polarization!r}; expected one of {sorted(_POLARIZATIONS)}")
+    co, cross, _ = _POLARIZATIONS[name]
+    delta = 0.5 * math.asin(10.0 ** (-isolation_db / 20.0))
+    return math.cos(delta) * np.array(co, dtype=np.complex128) + math.sin(delta) * np.array(cross, dtype=np.complex128)
+
+
+def _hv_basis(k_dir: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Unit ``(h, v)`` transverse to the propagation direction (``h = y`` for a vertical ray)."""
+    n = math.hypot(float(k_dir[0]), float(k_dir[1]))
+    h = np.array([-k_dir[1] / n, k_dir[0] / n, 0.0]) if n > 1e-9 else np.array([0.0, 1.0, 0.0])
+    return h, np.cross(k_dir, h)
+
+
+def _split_te_tm(field_vec: np.ndarray, k_dir: np.ndarray, normal: np.ndarray) -> tuple[np.ndarray, complex, complex]:
+    """TE unit vector ``s`` and the field's ``(TE, TM)`` components along ``s`` and ``s x k_dir``."""
+    s = np.cross(k_dir, normal)
+    n = float(np.linalg.norm(s))
+    s = s / n if n > 1e-9 else _hv_basis(k_dir)[0]
+    return s, complex(field_vec @ s), complex(field_vec @ np.cross(s, k_dir))
+
+
+def _reflect_field(field_vec: np.ndarray, k_in: np.ndarray, normal: np.ndarray, r_te: complex, r_tm: complex) -> tuple[np.ndarray, np.ndarray]:
+    """Field vector and direction after specular reflection at a plane."""
+    k_out = k_in - 2.0 * float(np.dot(k_in, normal)) * normal
+    s, e_te, e_tm = _split_te_tm(field_vec, k_in, normal)
+    return r_te * e_te * s + r_tm * e_tm * np.cross(s, k_out), k_out
+
+
+def _fresnel_edge_gain(nu: float) -> complex:
+    """Total field behind a knife edge over the free-space field, ITU-R P.526-15 eq. (27)-(30).
+
+    ``nu > 0``: the edge protrudes above the direct ray. 1 far below it, 0.5 at ``nu = 0``.
+    """
+    s_v, c_v = fresnel(float(nu))
+    return 0.5 * (1.0 + 1.0j) * complex(0.5 - c_v, -(0.5 - s_v))
 
 
 def _knife_edge_gain(nu: float) -> complex:
-    """Complex amplitude ratio of ITU-R P.526 single knife-edge diffraction."""
-    if nu <= -0.78:
-        return 1.0 + 0.0j
-    j_db = 6.9 + 20.0 * math.log10(math.sqrt((nu - 0.1) ** 2 + 1.0) + nu - 0.1)
-    amp = 10.0 ** (-j_db / 20.0)
-    # Approximate Fresnel diffraction phase lag (-pi/4 for deep shadow)
-    phase = -0.25 * math.pi * max(0.0, min(1.0, (nu + 0.78) / 1.5))
-    return amp * cmath.exp(1j * phase)
+    """:func:`_fresnel_edge_gain` for a path delayed by the detour over the edge, whose carrier phase carries ``pi nu^2 / 2``."""
+    return _fresnel_edge_gain(nu) * cmath.exp(0.5j * math.pi * nu * nu)
+
+
+def _double_edge_gain(d_a: float, d_b: float, d_c: float, nu_1: float, nu_2: float, lam: float) -> complex:
+    """Field behind two successive parallel edges over free space, with the detour's carrier phase removed.
+
+    Solves the two-screen Kirchhoff integral (the double knife edge of Millington, Hewitt and Immirzi, 1962) by quadrature
+    along the path of steepest descent. ``nu_1`` and ``nu_2`` belong to the sub-paths source-edge-edge and edge-edge-receiver;
+    either may be negative (an edge just below its sub-path).
+    """
+    k = 2.0 * math.pi / lam
+    # Heights over the line through both edge tips
+    h_t = -nu_1 * math.sqrt(0.5 * lam * d_a * d_b / (d_a + d_b)) * (d_a + d_b) / d_b
+    h_r = -nu_2 * math.sqrt(0.5 * lam * d_b * d_c / (d_b + d_c)) * (d_b + d_c) / d_b
+    d_tot = d_a + d_b + d_c
+    s = 8.0 * math.sqrt(d_a / k) * np.linspace(0.0, 1.0, 513) ** 2
+    x = s * cmath.exp(-0.25j * math.pi)
+    bc = d_b * d_c / (d_b + d_c)
+    arg = -(x * d_c + h_r * d_b) / (d_b + d_c) * cmath.sqrt(0.5j * k / bc)
+    # Phases relative to the ray over both tips
+    integrand = np.exp(-0.5j * k * (x * x - 2.0 * x * h_t) / d_a - 0.5j * k * ((h_r - x) ** 2 / (d_b + d_c) - h_r * h_r / d_c)) * erfc(arg)
+    return complex(0.5 * math.sqrt(d_tot / (lam * d_a * (d_b + d_c))) * np.trapezoid(integrand, s))
 
 
 def _query_grid_candidates(mesh: _TriangleMeshCache, p0: np.ndarray, p1: np.ndarray) -> np.ndarray | None:
     """Walk the 2D uniform grid along segment ``p0 -> p1`` and return unique candidate triangle IDs."""
     if mesh.grid_res <= 0 or mesh.grid_cells is None or mesh.grid_xy_min is None or mesh.grid_xy_step is None:
         return None
-    g = mesh.grid_res
-    x0 = float((p0[0] - mesh.grid_xy_min[0]) / mesh.grid_xy_step[0])
-    y0 = float((p0[1] - mesh.grid_xy_min[1]) / mesh.grid_xy_step[1])
-    x1 = float((p1[0] - mesh.grid_xy_min[0]) / mesh.grid_xy_step[0])
-    y1 = float((p1[1] - mesh.grid_xy_min[1]) / mesh.grid_xy_step[1])
-    n_steps = max(1, int(math.ceil(max(abs(x1 - x0), abs(y1 - y0)) * 2.0)))
-    if n_steps > g * 4:
-        return None
-    ts = np.linspace(0.0, 1.0, n_steps + 1)
-    gxs = np.clip(np.floor(x0 + (x1 - x0) * ts).astype(np.int64), 0, g - 1)
-    gys = np.clip(np.floor(y0 + (y1 - y0) * ts).astype(np.int64), 0, g - 1)
-    seen: set[tuple[int, int]] = set()
-    parts: list[np.ndarray] = []
-    for gx, gy in zip(gxs, gys, strict=True):
-        key = (int(gx), int(gy))
-        if key in seen:
-            continue
-        seen.add(key)
-        arr = mesh.grid_cells[key[0]][key[1]]
-        if arr.size > 0:
-            parts.append(arr)
+    a = (p0[:2] - mesh.grid_xy_min) / mesh.grid_xy_step
+    b = (p1[:2] - mesh.grid_xy_min) / mesh.grid_xy_step
+    # Cut the segment at every grid line it crosses: each piece lies in one cell, the one that holds its middle
+    lines = np.arange(mesh.grid_res + 1, dtype=np.float64)
+    cuts = np.concatenate([(lines - a[ax]) / (b[ax] - a[ax]) for ax in (0, 1) if abs(b[ax] - a[ax]) > 1e-12] or [lines[:0]])
+    ts = np.concatenate(([0.0], np.sort(cuts[(cuts > 0.0) & (cuts < 1.0)]), [1.0]))
+    cells = np.floor(a + (b - a) * (0.5 * (ts[1:] + ts[:-1]))[:, None]).astype(np.int64)
+    parts = [mesh.grid_cells[gx][gy] for gx, gy in set(map(tuple, np.clip(cells, 0, mesh.grid_res - 1).tolist()))]
+    parts = [ids for ids in parts if ids.size > 0]
     if not parts:
         return np.zeros(0, dtype=np.int32)
     return np.unique(np.concatenate(parts))
@@ -410,101 +497,52 @@ def _segment_triangle_hits(
     ignore_plane_ids: tuple[int, ...] = (),
     t_eps: float = 1e-6,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Return ``(hit_tri_indices, hit_t)`` for segment ``p0 -> p1`` strictly inside ``(t_eps, 1 - t_eps)``."""
-    n_tri = mesh.v0.shape[0]
-    if n_tri == 0:
-        return np.zeros(0, dtype=np.int32), np.zeros(0, dtype=np.float64)
-
+    """Return ``(hit_tri_indices, hit_t)`` for segment ``p0 -> p1`` strictly inside ``(t_eps, 1 - t_eps)`` (Moller-Trumbore)."""
     seg_min = np.minimum(p0, p1) - 1e-6
     seg_max = np.maximum(p0, p1) + 1e-6
-    grid_cand = _query_grid_candidates(mesh, p0, p1)
-    if grid_cand is not None:
-        if grid_cand.size == 0:
-            return np.zeros(0, dtype=np.int32), np.zeros(0, dtype=np.float64)
-        cand_mask = np.all((mesh.aabb_max[grid_cand] >= seg_min[None, :]) & (mesh.aabb_min[grid_cand] <= seg_max[None, :]), axis=1)
-        idx = grid_cand[cand_mask]
-        if ignore_plane_ids and idx.size > 0:
-            keep = np.ones(idx.size, dtype=bool)
-            for ip in ignore_plane_ids:
-                keep &= mesh.plane_id[idx] != ip
-            idx = idx[keep]
-    else:
-        cand = np.all((mesh.aabb_max >= seg_min[None, :]) & (mesh.aabb_min <= seg_max[None, :]), axis=1)
-        if ignore_plane_ids:
-            for ip in ignore_plane_ids:
-                cand &= mesh.plane_id != ip
-        idx = np.flatnonzero(cand)
-    if idx.size == 0:
-        return np.zeros(0, dtype=np.int32), np.zeros(0, dtype=np.float64)
-
+    idx = _query_grid_candidates(mesh, p0, p1)
+    if idx is None:
+        idx = np.arange(mesh.v0.shape[0])
+    keep = np.all((mesh.aabb_max[idx] >= seg_min) & (mesh.aabb_min[idx] <= seg_max), axis=1)
+    for ip in ignore_plane_ids:
+        keep &= mesh.plane_id[idx] != ip
+    idx = idx[keep]
     d_vec = p1 - p0
-    # Vectorized 3D ray-AABB slab pre-filter before Moller-Trumbore cross products
+    # Vectorized 3D ray-AABB slab pre-filter before the cross products
     if idx.size > 16:
-        inv_d = np.where(np.abs(d_vec) > 1e-12, 1.0 / np.where(np.abs(d_vec) > 1e-12, d_vec, 1.0), 0.0)
         b_min = mesh.aabb_min[idx] - 1e-6
         b_max = mesh.aabb_max[idx] + 1e-6
         t_min = np.zeros(idx.size, dtype=np.float64)
         t_max = np.ones(idx.size, dtype=np.float64)
-        slab_ok = np.ones(idx.size, dtype=bool)
-        for ax in range(3):
-            if abs(float(d_vec[ax])) <= 1e-12:
-                slab_ok &= (p0[ax] >= b_min[:, ax]) & (p0[ax] <= b_max[:, ax])
-            else:
-                ta = (b_min[:, ax] - p0[ax]) * inv_d[ax]
-                tb = (b_max[:, ax] - p0[ax]) * inv_d[ax]
-                t_min = np.maximum(t_min, np.minimum(ta, tb))
-                t_max = np.minimum(t_max, np.maximum(ta, tb))
-        slab_ok &= (t_max >= t_min) & (t_max > t_eps) & (t_min < 1.0 - t_eps)
-        if not np.any(slab_ok):
-            return np.zeros(0, dtype=np.int32), np.zeros(0, dtype=np.float64)
-        idx = idx[slab_ok]
+        for ax in np.flatnonzero(np.abs(d_vec) > 1e-12):  # an axis without travel was settled by the box overlap above
+            ta = (b_min[:, ax] - p0[ax]) / d_vec[ax]
+            tb = (b_max[:, ax] - p0[ax]) / d_vec[ax]
+            t_min = np.maximum(t_min, np.minimum(ta, tb))
+            t_max = np.minimum(t_max, np.maximum(ta, tb))
+        idx = idx[(t_max >= t_min) & (t_max > t_eps) & (t_min < 1.0 - t_eps)]
+    if idx.size == 0:
+        return np.zeros(0, dtype=np.int32), np.zeros(0, dtype=np.float64)
 
-    e1 = mesh.e1[idx]
-    e2 = mesh.e2[idx]
-    h = np.cross(d_vec[None, :], e2)
+    e1, e2 = mesh.e1[idx], mesh.e2[idx]
+    h = np.cross(d_vec, e2)
     det = np.einsum("ij,ij->i", e1, h)
-    ok = np.abs(det) > 1e-12
-    if not np.any(ok):
-        return np.zeros(0, dtype=np.int32), np.zeros(0, dtype=np.float64)
-
-    idx = idx[ok]
-    e1 = e1[ok]
-    e2 = e2[ok]
-    h = h[ok]
-    inv_det = 1.0 / det[ok]
-    s = p0[None, :] - mesh.v0[idx]
+    crossing = np.abs(det) > 1e-12
+    inv_det = 1.0 / np.where(crossing, det, 1.0)
+    s = p0 - mesh.v0[idx]
     u = inv_det * np.einsum("ij,ij->i", s, h)
-    ok_u = (u >= -1e-7) & (u <= 1.0 + 1e-7)
-    if not np.any(ok_u):
-        return np.zeros(0, dtype=np.int32), np.zeros(0, dtype=np.float64)
-
-    idx = idx[ok_u]
-    e1 = e1[ok_u]
-    e2 = e2[ok_u]
-    inv_det = inv_det[ok_u]
-    s = s[ok_u]
-    u = u[ok_u]
     q = np.cross(s, e1)
-    v = inv_det * np.einsum("ij,j->i", q, d_vec)
-    ok_v = (v >= -1e-7) & (u + v <= 1.0 + 1e-7)
-    if not np.any(ok_v):
-        return np.zeros(0, dtype=np.int32), np.zeros(0, dtype=np.float64)
-
-    idx = idx[ok_v]
-    e2 = e2[ok_v]
-    inv_det = inv_det[ok_v]
-    q = q[ok_v]
+    v = inv_det * (q @ d_vec)
     t = inv_det * np.einsum("ij,ij->i", e2, q)
-    ok_t = (t > t_eps) & (t < 1.0 - t_eps)
-    return idx[ok_t], t[ok_t]
+    ok = crossing & (u >= -1e-7) & (v >= -1e-7) & (u + v <= 1.0 + 1e-7) & (t > t_eps) & (t < 1.0 - t_eps)
+    return idx[ok], t[ok]
 
 
-def _point_in_plane_group(mesh: _TriangleMeshCache, grp_id: int, pt: np.ndarray, tol: float = 1e-6) -> bool:
-    """Return True if ``pt`` (known coplanar with group ``grp_id``) lies inside any group triangle."""
+def _triangle_at_point(mesh: _TriangleMeshCache, grp_id: int, pt: np.ndarray, tol: float = 1e-6) -> int:
+    """Index of the triangle of coplanar group ``grp_id`` that contains the coplanar point ``pt``, or -1."""
     gmin = mesh.grp_aabb_min[grp_id] - tol
     gmax = mesh.grp_aabb_max[grp_id] + tol
     if np.any(pt < gmin) or np.any(pt > gmax):
-        return False
+        return -1
     t_idxs = mesh.grp_tri_indices[grp_id]
     v0 = mesh.v0[t_idxs]
     e1 = mesh.e1[t_idxs]
@@ -516,55 +554,208 @@ def _point_in_plane_group(mesh: _TriangleMeshCache, grp_id: int, pt: np.ndarray,
     d20 = np.einsum("ij,ij->i", vp, e1)
     d21 = np.einsum("ij,ij->i", vp, e2)
     denom = d00 * d11 - d01 * d01
-    good = np.abs(denom) > 1e-18
-    if not np.any(good):
-        return False
-    inv_den = 1.0 / denom[good]
-    u = (d11[good] * d20[good] - d01[good] * d21[good]) * inv_den
-    v = (d00[good] * d21[good] - d01[good] * d20[good]) * inv_den
-    return bool(np.any((u >= -tol) & (v >= -tol) & (u + v <= 1.0 + tol)))
+    u = (d11 * d20 - d01 * d21) / denom
+    v = (d00 * d21 - d01 * d20) / denom
+    inside = np.flatnonzero((u >= -tol) & (v >= -tol) & (u + v <= 1.0 + tol))
+    return int(t_idxs[inside[0]]) if inside.size else -1
 
 
-def _closest_point_on_segment(a: np.ndarray, b: np.ndarray, p: np.ndarray) -> np.ndarray:
-    ab = b - a
-    denom = float(np.dot(ab, ab))
-    if denom < 1e-12:
-        return a
-    s = max(0.0, min(1.0, float(np.dot(p - a, ab) / denom)))
-    return a + s * ab
+def _edge_detours(mesh: _TriangleMeshCache, edges: np.ndarray, p0: np.ndarray, p1: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Shortest path ``p0 -> edge -> p1`` for each edge index: ``(points (n, 3), detour over the straight line [m], interior)``."""
+    a = mesh.edge_a[edges]
+    along = mesh.edge_b[edges] - a
+    length = np.linalg.norm(along, axis=1)
+    along = along / length[:, None]
+    z0, z1 = np.einsum("ij,ij->i", p0 - a, along), np.einsum("ij,ij->i", p1 - a, along)
+    r0 = np.linalg.norm(p0 - a - z0[:, None] * along, axis=1)
+    r1 = np.linalg.norm(p1 - a - z1[:, None] * along, axis=1)
+    z = (z0 * r1 + z1 * r0) / np.maximum(r0 + r1, 1e-12)  # equal angles to the edge on both sides (Fermat, Keller cone)
+    pts = a + np.clip(z, 0.0, length)[:, None] * along
+    detour = np.linalg.norm(pts - p0, axis=1) + np.linalg.norm(pts - p1, axis=1) - float(np.linalg.norm(p1 - p0))
+    return pts, np.maximum(detour, 0.0), (z > 0.0) & (z < length)
 
 
-def _closest_approach_on_edge_to_los(
-    p_tx: np.ndarray,
-    p_rx: np.ndarray,
-    ea: np.ndarray,
-    eb: np.ndarray,
-) -> tuple[float, float, float, np.ndarray]:
-    """Return ``(s_edge, t_los, h_signed_above_los, edge_pt)`` via 3D skew-segment geometry."""
-    u = eb - ea
-    v = p_rx - p_tx
-    w0 = ea - p_tx
-    a = float(np.dot(u, u))
-    b = float(np.dot(u, v))
-    c = float(np.dot(v, v))
-    d = float(np.dot(u, w0))
-    e = float(np.dot(v, w0))
-    denom = a * c - b * b
-    if abs(denom) < 1e-12:
-        s_e = 0.5
-        t_l = max(0.01, min(0.99, e / max(c, 1e-12)))
-    else:
-        s_e = (b * e - c * d) / denom
-        t_l = (a * e - b * d) / denom
-    s_e = max(0.0, min(1.0, s_e))
-    t_l = max(0.01, min(0.99, t_l))
-    pe = ea + s_e * u
-    pl = p_tx + t_l * v
-    h = float(np.linalg.norm(pe - pl))
-    # Signed vertical clearance: positive when edge sits above the LOS ray
-    if pe[2] < pl[2] - 1e-6:
-        h = -h
-    return s_e, t_l, h, pe
+def _nearest_edge_below(
+    mesh: _TriangleMeshCache, p0: np.ndarray, p1: np.ndarray, lam: float, skip_edge: int = -1, slack_m: float = 0.0, earth_radius_m: float | None = None
+) -> tuple[float, float, np.ndarray]:
+    """Edge just clear of the ray ``p0 -> p1``: ``(v <= 0, weight, point)``; the weight tapers to 0 at ``v = -3``.
+
+    With ``slack_m`` an edge that stands up to that far into the ray counts too and gives ``v > 0``. With ``earth_radius_m``
+    the edges are raised by the Earth's bulge between the ends of the ray.
+    """
+    none = (-_LIT_TAPER_NU[1], 0.0, p0)
+    if mesh.edge_a.shape[0] == 0:
+        return none
+    pts, detour, interior = _edge_detours(mesh, np.arange(mesh.edge_a.shape[0]), p0, p1)
+    ends = [np.broadcast_to(p, pts.shape) - pts for p in (p0, p1)]  # as seen from the edge
+    if earth_radius_m is not None:
+        d0, d1 = (np.hypot(e[:, 0], e[:, 1]) for e in ends)
+        pts[:, 2] += d0 * d1 / (2.0 * earth_radius_m)
+        for e, d in zip(ends, (d0, d1), strict=True):
+            e[:, 2] -= d * d / (2.0 * earth_radius_m)
+        detour = np.linalg.norm(pts - p0, axis=1) + np.linalg.norm(pts - p1, axis=1) - _dist(p0, p1)
+    ok = interior & (detour < 0.25 * lam * _LIT_TAPER_NU[1] ** 2)
+    ok &= (np.linalg.norm(pts - p0, axis=1) > _MIN_EDGE_DISTANCE_M) & (np.linalg.norm(pts - p1, axis=1) > _MIN_EDGE_DISTANCE_M)
+    if skip_edge >= 0:
+        ok[skip_edge] = False
+    idx = np.flatnonzero(ok)
+    if idx.size == 0:
+        return none
+    u = (p1 - p0) / float(np.linalg.norm(p1 - p0))
+    away = pts[idx] - p0
+    away = away - (away @ u)[:, None] * u
+    clearance = np.linalg.norm(away, axis=1)
+    away /= np.maximum(clearance, 1e-12)[:, None]
+    in_1, in_2 = mesh.edge_in1[idx], mesh.edge_in2[idx]
+    fall_1, fall_2 = np.einsum("ij,ij->i", in_1, away), np.einsum("ij,ij->i", in_2, away)
+    bend = np.linalg.norm(in_1 + in_2, axis=1)
+    # Heights of the endpoints over the planes of the two faces; the component of the other face tells which side is outside
+    along = mesh.edge_b[idx] - mesh.edge_a[idx]
+    n_1, n_2 = np.cross(along, in_1), np.cross(along, in_2)
+    n_1, n_2 = n_1 * -np.sign(np.einsum("ij,ij->i", n_1, in_2))[:, None], n_2 * -np.sign(np.einsum("ij,ij->i", n_2, in_1))[:, None]
+    hidden = [np.einsum("ij,ij->i", n_1, e[idx]) * np.einsum("ij,ij->i", n_2, e[idx]) < 0.0 for e in ends]
+    crest = mesh.edge_is_terrain[idx] & (bend > _MIN_CREST_BEND) & hidden[0] & hidden[1]
+    touching = (clearance < 1e-9) & ((bend > _MIN_EDGE_BEND) | crest)
+    below = touching | ((fall_1 + fall_2 > _MIN_EDGE_BEND) & (np.minimum(fall_1, fall_2) > -0.5 * _MIN_EDGE_BEND)) | (crest & (fall_1 + fall_2 > 0.0))
+    above = (clearance < slack_m) & ((fall_1 + fall_2 < -_MIN_EDGE_BEND) | (crest & (fall_1 + fall_2 < 0.0)))
+    nu = np.where(above, 2.0, -2.0) * np.sqrt(detour[idx] / lam)
+    if not np.any(below | above):
+        return none
+    best = int(np.argmax(np.where(below | above, nu, -np.inf)))
+    return float(nu[best]), min(1.0, (_LIT_TAPER_NU[1] + float(nu[best])) / (_LIT_TAPER_NU[1] - _LIT_TAPER_NU[0])), pts[idx[best]]
+
+
+def _dist(a: np.ndarray, b: np.ndarray) -> float:
+    return float(np.linalg.norm(b - a))
+
+
+def _path_over_two_edges(
+    p0: np.ndarray, q1: np.ndarray, q2: np.ndarray, p1: np.ndarray, lam: float, sign_1: float = 1.0, sign_2: float = 1.0
+) -> tuple[float, complex]:
+    """``(length [m], gain over free space)`` of ``p0 -> q1 -> q2 -> p1``; a negative sign puts that edge below its sub-path."""
+    d_a, d_b, d_c = _dist(p0, q1), _dist(q1, q2), _dist(q2, p1)
+    nu_1 = 2.0 * math.sqrt(max(0.0, d_a + d_b - _dist(p0, q2)) / lam)
+    nu_2 = 2.0 * math.sqrt(max(0.0, d_b + d_c - _dist(q1, p1)) / lam)
+    return d_a + d_b + d_c, _double_edge_gain(d_a, d_b, d_c, math.copysign(nu_1, sign_1), math.copysign(nu_2, sign_2), lam)
+
+
+def _path_over_one_edge(mesh: _TriangleMeshCache, p0: np.ndarray, q: np.ndarray, p1: np.ndarray, lam: float, edge: int) -> tuple[float, complex]:
+    """``(length [m], gain over free space)`` of ``p0 -> q -> p1``, including a second edge just clear of either half."""
+    d = _dist(p0, q) + _dist(q, p1)
+    gain = _knife_edge_gain(2.0 * math.sqrt(max(0.0, d - _dist(p0, p1)) / lam))
+    slack = 1.5 * _NUDGE_M
+    near, far = _nearest_edge_below(mesh, p0, q, lam, edge, slack), _nearest_edge_below(mesh, q, p1, lam, edge, slack)
+    nu, weight, q2 = max(near, far, key=lambda item: item[0])
+    if weight > 0.0:
+        d2, gain2 = _path_over_two_edges(p0, q2, q, p1, lam, sign_1=nu) if near[0] > far[0] else _path_over_two_edges(p0, q, q2, p1, lam, sign_2=nu)
+        gain += weight * (gain2 * cmath.exp(-2j * math.pi * (d2 - d) / lam) - gain)
+    return d, gain
+
+
+def _diffract_over_objects(
+    mesh: _TriangleMeshCache, p_tx: np.ndarray, p_rx: np.ndarray, lam: float, blockers: np.ndarray
+) -> tuple[float, complex, list[np.ndarray], tuple[int, ...]] | None:
+    """Strongest path over one edge, or else over two, of the blocking objects: ``(length, gain, points, edge ids)``."""
+    bend = np.linalg.norm(mesh.edge_in1 + mesh.edge_in2, axis=1)
+    edges = np.flatnonzero(np.isin(mesh.edge_obj_id, blockers) & (bend > _MIN_EDGE_BEND))
+    if edges.size == 0:
+        return None
+    outward = -(mesh.edge_in1 + mesh.edge_in2) / np.maximum(bend, 1e-12)[:, None]
+    pts, detour, _ = _edge_detours(mesh, edges, p_tx, p_rx)
+    off = _NUDGE_M * outward
+    from_tx: list[int] = []
+    from_rx: list[int] = []
+    for i in np.argsort(detour)[:_MAX_TESTED_EDGES]:
+        e, q = int(edges[i]), pts[i]
+        if min(_dist(p_tx, q), _dist(q, p_rx)) < _MIN_EDGE_DISTANCE_M:
+            continue
+        ahead = 0.01 * (p_rx - p_tx) / _dist(p_tx, p_rx)
+        if _segment_triangle_hits(mesh, q + off[e] - ahead, q + off[e] + ahead)[0].size > 0:
+            continue  # a seam inside a larger surface, not a free edge
+        seen_tx = _segment_triangle_hits(mesh, p_tx, q + off[e], t_eps=1e-4)[0].size == 0
+        seen_rx = _segment_triangle_hits(mesh, q + off[e], p_rx, t_eps=1e-4)[0].size == 0
+        if seen_tx and seen_rx:
+            d, gain = _path_over_one_edge(mesh, p_tx, q, p_rx, lam, e)
+            return d, gain, [q], (e,)
+        if seen_tx:
+            from_tx.append(e)
+        elif seen_rx:
+            from_rx.append(e)
+
+    pairs = []
+    for e1 in from_tx[:_MAX_PAIRED_EDGES]:
+        for e2 in from_rx[:_MAX_PAIRED_EDGES]:
+            q2 = p_rx
+            for _ in range(3):  # alternate the one-edge solution
+                q1 = _edge_detours(mesh, np.array([e1]), p_tx, q2)[0][0]
+                q2 = _edge_detours(mesh, np.array([e2]), q1, p_rx)[0][0]
+            if min(_dist(p_tx, q1), _dist(q1, q2), _dist(q2, p_rx)) > _MIN_EDGE_DISTANCE_M:
+                pairs.append((_dist(p_tx, q1) + _dist(q1, q2) + _dist(q2, p_rx), e1, e2, q1, q2))
+    for _, e1, e2, q1, q2 in sorted(pairs, key=lambda item: item[0]):
+        hops = ((p_tx, q1 + off[e1]), (q1 + off[e1], q2 + off[e2]), (q2 + off[e2], p_rx))
+        if all(_segment_triangle_hits(mesh, a, b, t_eps=1e-4)[0].size == 0 for a, b in hops):
+            d, gain = _path_over_two_edges(p_tx, q1, q2, p_rx, lam)
+            return d, gain, [q1, q2], (e1, e2)
+    return None
+
+
+def _diffract_over_terrain(
+    mesh: _TriangleMeshCache, p_tx: np.ndarray, p_rx: np.ndarray, lam: float, earth_radius_m: float | None, bulge_pt: np.ndarray | None
+) -> tuple[float, complex, list[np.ndarray], tuple[int, ...]] | None:
+    """Path over the one or two dominant crests of the terrain profile below the ray: ``(length, gain, points, edge ids)``.
+
+    The crests are the vertices of the taut string over the profile. Of more than two, the edge with the largest ``v`` and
+    the one with the largest ``v`` on the sub-paths beside it are kept.
+    """
+    v_xy = p_rx[:2] - p_tx[:2]
+    d_xy = float(np.linalg.norm(v_xy))
+    if d_xy < 1e-3:
+        return None
+    edges = np.flatnonzero(mesh.edge_is_terrain)
+    a, w = mesh.edge_a[edges], mesh.edge_b[edges] - mesh.edge_a[edges]
+    denom = v_xy[0] * w[:, 1] - v_xy[1] * w[:, 0]
+    ok = np.abs(denom) > 1e-9
+    edges, a, w, denom = edges[ok], a[ok], w[ok], denom[ok]
+    d0 = a[:, :2] - p_tx[:2]
+    t = (d0[:, 0] * w[:, 1] - d0[:, 1] * w[:, 0]) / denom
+    s_e = (d0[:, 0] * v_xy[1] - d0[:, 1] * v_xy[0]) / denom
+    ok = (t > 1e-3) & (t < 1.0 - 1e-3) & (s_e >= -1e-6) & (s_e <= 1.0 + 1e-6)
+    edges, t = edges[ok], t[ok]
+    pts = a[ok] + s_e[ok, None] * w[ok]
+    if earth_radius_m is not None:
+        pts[:, 2] += t * (1.0 - t) * d_xy * d_xy / (2.0 * earth_radius_m)
+    if bulge_pt is not None:
+        edges, pts = np.append(edges, -1), np.vstack([pts, bulge_pt])
+        t = np.append(t, float(np.dot(bulge_pt[:2] - p_tx[:2], v_xy)) / d_xy**2)
+    hull: list[tuple[float, np.ndarray, int]] = [(0.0, p_tx, -1)]
+    for i in [*np.argsort(t), -1]:
+        new = (1.0, p_rx, -1) if i < 0 else (float(t[i]), pts[i], int(edges[i]))
+        while len(hull) > 1:
+            (t0, q0, _), (t1, q1, _) = hull[-2:]
+            if q1[2] > q0[2] + (new[1][2] - q0[2]) * (t1 - t0) / (new[0] - t0) + 1e-6 and new[0] - t1 > 1e-6:
+                break
+            hull.pop()
+        hull.append(new)
+    crests = hull[1:-1]
+    if not crests:
+        if t.size == 0:
+            return None
+        i = int(np.argmax(pts[:, 2] - t * (p_rx[2] - p_tx[2])))  # grazing: the highest point just touches the ray
+        crests = [(float(t[i]), pts[i], int(edges[i]))]
+
+    def _main(p0: np.ndarray, p1: np.ndarray, items: list[tuple[float, np.ndarray, int]]) -> tuple[float, int]:
+        return max(((_dist(p0, q) + _dist(q, p1) - _dist(p0, p1), i) for i, (_, q, _) in enumerate(items)), default=(-1.0, 0))
+
+    m = _main(p_tx, p_rx, crests)[1]
+    q_m = crests[m][1]
+    left, right = _main(p_tx, q_m, crests[:m]), _main(q_m, p_rx, crests[m + 1 :])
+    if max(left[0], right[0]) < 0.0:
+        d, gain = _path_over_one_edge(mesh, p_tx, q_m, p_rx, lam, crests[m][2])
+        return d, gain, [q_m], (crests[m][2],)
+    second = left[1] if left[0] > right[0] else m + 1 + right[1]
+    (_, q1, e1), (_, q2, e2) = crests[min(m, second)], crests[max(m, second)]
+    d, gain = _path_over_two_edges(p_tx, q1, q2, p_rx, lam)
+    return d, gain, [q1, q2], (e1, e2)
 
 
 def _dir_to_az_el_deg(vec: np.ndarray) -> tuple[float, float]:
@@ -583,40 +774,26 @@ def _antenna_amplitude_gain(pattern: str, dir_enu: np.ndarray) -> float:
 
     ``dir_enu`` points away from the antenna toward the propagation link / scatterer.
     """
-    pat = str(pattern).lower().strip()
-    if pat in ("", "iso", "isotropic", "omni"):
-        return 1.0
+    pat, _, boresight = str(pattern).lower().strip().partition("@")
     n = float(np.linalg.norm(dir_enu))
-    if n < 1e-12:
-        return 1.0
-    u = dir_enu / n
-    el_rad = math.asin(max(-1.0, min(1.0, float(u[2]))))
-    az_rad = math.atan2(float(u[0]), float(u[1]))  # 0 = North (+Y)
+    gain = 1.0
+    if pat in ("", "iso", "isotropic", "omni") or n < 1e-12:
+        return gain
+    el_rad = math.asin(max(-1.0, min(1.0, float(dir_enu[2]) / n)))
     if pat == "dipole":
-        # Normalized vertical half-wave dipole sin(theta) ≈ cos(el)
-        return max(0.05, abs(math.cos(el_rad)))
-    if pat == "zenith_cone":
+        # Vertical half-wave dipole, sin(theta) approximation
+        gain = max(0.05, math.cos(el_rad))
+    elif pat == "zenith_cone":
         # Zenith-peaked dome/cone pattern (good for sky/GNSS or overhead UAV)
-        g = max(0.08, math.sin(max(0.0, el_rad)) * 0.85 + 0.15)
-        return g
-    if pat in ("sector_60deg", "hex_panel_db4e"):
-        # 60-deg azimuth raised-cosine panel with optional @az_deg suffix (e.g. "hex_panel_db4e@120")
-        c_az = math.cos(az_rad)
+        gain = max(0.08, math.sin(max(0.0, el_rad)) * 0.85 + 0.15)
+    elif pat in ("sector_60deg", "hex_panel_db4e"):
+        # 60-deg azimuth raised-cosine panel with optional @az_deg suffix (e.g. "hex_panel_db4e@120"); 0 = North (+Y)
+        off_rad = math.atan2(float(dir_enu[0]), float(dir_enu[1])) - math.radians(float(boresight or 0.0))
         fb = 0.10 if pat == "sector_60deg" else 0.14  # -20 dB / -17 dB front-to-back
-        az_g = fb + (1.0 - fb) * (max(0.0, c_az) ** 3.2)
-        el_g = max(0.15, math.cos(el_rad) ** 1.2)
-        return az_g * el_g
-    if pat.startswith("sector_60deg@") or pat.startswith("hex_panel_db4e@"):
-        try:
-            bore_deg = float(pat.split("@", 1)[1])
-        except ValueError:
-            bore_deg = 0.0
-        d_az = math.radians(((math.degrees(az_rad) - bore_deg + 180.0) % 360.0) - 180.0)
-        fb = 0.10 if pat.startswith("sector_60deg") else 0.14
-        az_g = fb + (1.0 - fb) * (max(0.0, math.cos(d_az)) ** 3.2)
-        el_g = max(0.15, math.cos(el_rad) ** 1.2)
-        return az_g * el_g
-    return 1.0
+        gain = (fb + (1.0 - fb) * max(0.0, math.cos(off_rad)) ** 3.2) * max(0.15, math.cos(el_rad) ** 1.2)
+    else:
+        warnings.warn(f"Unknown antenna_pattern {pattern!r}: treated as isotropic", stacklevel=2)
+    return gain
 
 
 def _correlated_shadow_gain_linear(
@@ -629,7 +806,7 @@ def _correlated_shadow_gain_linear(
     """Deterministic spatially-correlated log-normal shadow fading via random Fourier features."""
     if std_db <= 0.0:
         return 1.0
-    seed_bytes = hashlib.sha256(f"{scene_digest}|{rx_id}|shadow".encode("utf-8")).digest()[:8]
+    seed_bytes = hashlib.sha256(f"{scene_digest}|{rx_id}|shadow".encode()).digest()[:8]
     seed = int.from_bytes(seed_bytes, "little") & 0xFFFFFFFF
     rng = np.random.default_rng(seed)
     n_modes = 16
@@ -641,12 +818,19 @@ def _correlated_shadow_gain_linear(
     return 10.0 ** (gain_db / 20.0)
 
 
-def _solve_pair_record_type() -> None:
-    pass
+def _stable_path_id(key: tuple[Any, ...]) -> int:
+    """Deterministic non-negative int64 identity for a physical path key."""
+    return int.from_bytes(hashlib.sha256(repr(key).encode("utf-8")).digest()[:8], "little") >> 1
 
 
 class GeometricRTChannelProvider:
-    """Fast pure-NumPy 3D geometric raytracer compatible with :class:`SionnaRTChannelProvider`."""
+    """Fast pure-NumPy 3D geometric raytracer compatible with :class:`SionnaRTChannelProvider`.
+
+    ``min_rel_power_db`` drops paths weaker than this relative to the strongest one. The default of -100 dB is the dynamic
+    range of a 16-bit converter (98 dB); echoes 60-90 dB below the direct path are what a passive radar works with.
+    ``max_paths_per_link`` keeps the strongest paths. ``cross_pol_isolation_db`` is the coupling loss between orthogonally
+    polarized endpoints on the direct path; 30 dB is an engineering choice for a good linear antenna, not a standard value.
+    """
 
     provider_name = "geometric_rt"
 
@@ -662,7 +846,8 @@ class GeometricRTChannelProvider:
         max_second_order_planes: int = 16,
         max_specular_planes: int = 48,
         max_paths_per_link: int = 12,
-        min_rel_power_db: float = -45.0,
+        min_rel_power_db: float = -100.0,
+        cross_pol_isolation_db: float = 30.0,
         earth_curvature_k: float | None = None,
         shadow_fading_std_db: float = 0.0,
         shadow_corr_dist_m: float = 25.0,
@@ -682,6 +867,9 @@ class GeometricRTChannelProvider:
         self.max_specular_planes = max(4, int(max_specular_planes))
         self.max_paths_per_link = max(1, int(max_paths_per_link))
         self.min_rel_power_db = float(min_rel_power_db)
+        self.cross_pol_isolation_db = float(cross_pol_isolation_db)
+        if self.cross_pol_isolation_db < 0.0:
+            raise ValueError("cross_pol_isolation_db must be >= 0")
         self.earth_curvature_k = None if earth_curvature_k is None else float(earth_curvature_k)
         self.shadow_fading_std_db = max(0.0, float(shadow_fading_std_db))
         self.shadow_corr_dist_m = max(1.0, float(shadow_corr_dist_m))
@@ -740,10 +928,32 @@ class GeometricRTChannelProvider:
         """
         lam = C_LIGHT_MPS / carrier_hz
         two_pi_fc = 2.0 * math.pi * carrier_hz
-        pol = tx_pol if tx_pol == rx_pol else "AVG"
+        e_tx = _port_vector(tx_pol, self.cross_pol_isolation_db)
+        e_rx = _port_vector(rx_pol, self.cross_pol_isolation_db).conj()
+        same_basis = complex(e_rx @ e_tx)  # coupling of a path that keeps the (h, v) components
+        atmo_db_per_m = 0.0
+        if self.atmosphere is not None:
+            tilt = _POLARIZATIONS[str(tx_pol).strip().upper()][2]
+            atmo_db_per_m = gaseous_and_rain_attenuation_db_per_km(carrier_hz, self.atmosphere, rain_tilt_deg=tilt) / 1000.0
 
-        # Record: (tau, coeff, kind, hit_point, k_tx_dir, k_rx_dir, plane_ids)
-        raw_paths: list[tuple[float, complex, int, np.ndarray, np.ndarray, np.ndarray, tuple[int, ...]]] = []
+        def _launch(k_dir: np.ndarray) -> np.ndarray:
+            h_u, v_u = _hv_basis(k_dir)
+            return e_tx[0] * h_u + e_tx[1] * v_u
+
+        def _receive(field_vec: np.ndarray, k_dir: np.ndarray) -> complex:
+            h_u, v_u = _hv_basis(k_dir)
+            return complex(e_rx[0] * (field_vec @ h_u) + e_rx[1] * (field_vec @ v_u))
+
+        def _bounce(field_vec: np.ndarray, k_dir: np.ndarray, tri: int) -> tuple[np.ndarray, np.ndarray]:
+            n_t = mesh.normal[tri]
+            r_te, r_tm = _fresnel_te_tm(float(np.dot(k_dir, n_t)), float(mesh.eps_r[tri]), float(mesh.sigma[tri]), carrier_hz)
+            return _reflect_field(field_vec, k_dir, n_t, r_te, r_tm)
+
+        def _smoothness(k_dir: np.ndarray, tri: int) -> float:
+            return rayleigh_roughness_factor(float(np.dot(k_dir, mesh.normal[tri])), self.surface_roughness_m, carrier_hz)
+
+        # Delay, coefficient, interaction, hit point, departure and arrival directions, planes, path id, scatterer delay rate
+        raw_paths: list[tuple[float, complex, int, np.ndarray, np.ndarray, np.ndarray, tuple[int, ...], int, float]] = []
         d_los = float(np.linalg.norm(p_rx - p_tx))
         if d_los < 1e-6:
             az0, el0 = 0.0, 0.0
@@ -757,6 +967,10 @@ class GeometricRTChannelProvider:
                 "aoa_el_deg": el0,
                 "aod_az_deg": az0,
                 "aod_el_deg": el0,
+                "path_id": _stable_path_id((INTERACTION_LOS,)),
+                "scatterer_delay_rate": 0.0,
+                "departure_enu": (0.0, 1.0, 0.0),
+                "arrival_enu": (0.0, 1.0, 0.0),
             }]
 
         u_tx_to_rx = (p_rx - p_tx) / d_los
@@ -770,24 +984,21 @@ class GeometricRTChannelProvider:
             k_tx: np.ndarray,
             k_rx: np.ndarray,
             pids: tuple[int, ...],
+            key: tuple[Any, ...] = (),
+            sc_rate: float = 0.0,
         ) -> None:
             g_ant = _antenna_amplitude_gain(tx_pattern, k_tx) * _antenna_amplitude_gain(rx_pattern, k_rx)
-            g_atmo = 1.0
-            if self.atmosphere is not None:
-                path_len_m = float(tau_v) * C_LIGHT_MPS
-                atmo_db = total_atmospheric_loss_db(path_len_m, carrier_hz, self.atmosphere)
-                if atmo_db > 0.0:
-                    g_atmo = 10.0 ** (-atmo_db / 20.0)
-            raw_paths.append((tau_v, coef_v * g_ant * g_atmo, kind_v, hp_v, k_tx, k_rx, pids))
+            g_atmo = 10.0 ** (-atmo_db_per_m * float(tau_v) * C_LIGHT_MPS / 20.0)
+            raw_paths.append((tau_v, coef_v * g_ant * g_atmo, kind_v, hp_v, k_tx, k_rx, pids, _stable_path_id((kind_v, *pids, *key)), sc_rate))
 
         # Optional 4/3-Earth bulge check over multi-km baselines (k_e * R_earth)
         re_m = (self.earth_curvature_k * 6_371_000.0) if (self.earth_curvature_k is not None and self.earth_curvature_k > 0.0) else None
         hit_idx, hit_t = _segment_triangle_hits(mesh, p_tx, p_rx)
         los_blocked = hit_idx.size > 0
         curved_bulge_pt: np.ndarray | None = None
-        if re_m is not None and d_los > 500.0:  # noqa: PLR2004
+        if re_m is not None and d_los > 500.0:
             d_xy = float(np.linalg.norm(p_rx[:2] - p_tx[:2]))
-            if d_xy > 500.0 and mesh.edge_a.shape[0] > 0:  # noqa: PLR2004
+            if d_xy > 500.0 and mesh.edge_a.shape[0] > 0:
                 t_samp = np.linspace(0.05, 0.95, 25)
                 pts_xy = p_tx[:2][None, :] + t_samp[:, None] * (p_rx[:2] - p_tx[:2])[None, :]
                 z_los = p_tx[2] + t_samp * (p_rx[2] - p_tx[2])
@@ -796,7 +1007,7 @@ class GeometricRTChannelProvider:
                 max_pt: np.ndarray | None = None
                 z_lo_m = float(np.min(mesh.v0[:, 2])) - 50.0
                 z_hi_m = float(np.max(mesh.v0[:, 2])) + 50.0
-                for si, tv in enumerate(t_samp):
+                for si in range(t_samp.size):
                     px_s, py_s = float(pts_xy[si, 0]), float(pts_xy[si, 1])
                     p_top = np.array([px_s, py_s, z_hi_m], dtype=np.float64)
                     p_bot = np.array([px_s, py_s, z_lo_m], dtype=np.float64)
@@ -810,50 +1021,51 @@ class GeometricRTChannelProvider:
                 if max_h_over > 0.0 and max_pt is not None:
                     los_blocked = True
                     curved_bulge_pt = max_pt
+                elif not los_blocked:  # a crest between two samples may still stand in the way
+                    nu, _, crest_pt = _nearest_edge_below(mesh, p_tx, p_rx, lam, slack_m=d_xy * d_xy / (8.0 * re_m), earth_radius_m=re_m)
+                    if nu > 0.0:
+                        los_blocked = True
+                        curved_bulge_pt = crest_pt
 
         # 1. Direct LOS or dielectric slab transmission
         if self.include_los and not los_blocked:
             tau = d_los / C_LIGHT_MPS
-            amp = lam / (4.0 * math.pi * d_los)
+            amp = same_basis * lam / (4.0 * math.pi * d_los)
+            if self.include_diffraction:
+                nu, weight, _ = _nearest_edge_below(mesh, p_tx, p_rx, lam, earth_radius_m=re_m)
+                amp *= 1.0 + weight * (_fresnel_edge_gain(nu) - 1.0)
             _push(tau, amp * cmath.exp(-1j * two_pi_fc * tau), INTERACTION_LOS, 0.5 * (p_tx + p_rx), u_tx_to_rx, u_rx_to_tx, ())
-        elif self.include_transmission and los_blocked:
-            if not np.any(mesh.is_terrain[hit_idx]):
-                order = np.argsort(hit_t)
-                u_objs: list[int] = []
-                hit_pids: list[int] = []
-                total_gain = 1.0 + 0.0j
-                extra_delay_s = 0.0
-                ok_tx = True
-                for oi in order:
-                    ti = int(hit_idx[oi])
-                    obj_id = int(mesh.object_id[ti])
-                    if obj_id in u_objs:
-                        continue
-                    u_objs.append(obj_id)
-                    hit_pids.append(int(mesh.plane_id[ti]))
-                    if len(u_objs) > self.max_transmission_walls:
-                        ok_tx = False
-                        break
-                    cos_th = abs(float(np.dot(mesh.normal[ti], u_tx_to_rx)))
-                    t_wall = _slab_transmission(
-                        cos_th,
-                        float(mesh.eps_r[ti]),
-                        float(mesh.sigma[ti]),
-                        float(mesh.thickness[ti]),
-                        carrier_hz,
-                        polarization=pol,
-                    )
-                    total_gain *= t_wall
-                    extra_delay_s += float(mesh.thickness[ti]) * (math.sqrt(max(1.0, float(mesh.eps_r[ti]))) - 1.0) / C_LIGHT_MPS
-                if ok_tx and abs(total_gain) > 1e-6:
-                    tau = d_los / C_LIGHT_MPS + extra_delay_s
-                    amp = (lam / (4.0 * math.pi * d_los)) * total_gain
-                    _push(tau, amp * cmath.exp(-1j * two_pi_fc * tau), INTERACTION_TRANSMISSION, 0.5 * (p_tx + p_rx), u_tx_to_rx, u_rx_to_tx, tuple(hit_pids))
+        elif self.include_transmission and los_blocked and not np.any(mesh.is_terrain[hit_idx]):
+            wall_tris: list[int] = []
+            exit_t: dict[int, float] = {}  # object -> where the ray has left the slab entered last
+            for oi in np.argsort(hit_t):
+                ti, obj_id = int(hit_idx[oi]), int(mesh.object_id[hit_idx[oi]])
+                if float(hit_t[oi]) <= exit_t.get(obj_id, -1.0):
+                    continue  # second triangle of a split face, or the back of a wall modelled as a box
+                cos_th = abs(float(np.dot(mesh.normal[ti], u_tx_to_rx)))
+                exit_t[obj_id] = float(hit_t[oi]) + (1.01 * float(mesh.thickness[ti]) / max(cos_th, 0.05) + 1e-6) / d_los
+                wall_tris.append(ti)
+            if wall_tris and len(wall_tris) <= self.max_transmission_walls:
+                field_t = _launch(u_tx_to_rx)
+                extra_m = 0.0
+                phase = 0.0
+                for ti in wall_tris:
+                    n_w, d_w = mesh.normal[ti], float(mesh.thickness[ti])
+                    cos_th = abs(float(np.dot(n_w, u_tx_to_rx)))
+                    t_te, t_tm = _slab_te_tm(cos_th, float(mesh.eps_r[ti]), float(mesh.sigma[ti]), d_w, carrier_hz)
+                    s_w, e_te, e_tm = _split_te_tm(field_t, u_tx_to_rx, n_w)
+                    field_t = t_te * e_te * s_w + t_tm * e_tm * np.cross(s_w, u_tx_to_rx)
+                    root = cmath.sqrt(_complex_permittivity(float(mesh.eps_r[ti]), float(mesh.sigma[ti]), carrier_hz) - (1.0 - cos_th**2))
+                    extra_m += d_w * (root.real - cos_th)
+                    phase += 2.0 * math.pi * d_w * cos_th / lam  # the slab coefficient already carries the phase inside the wall
+                amp = lam / (4.0 * math.pi * d_los) * _receive(field_t, u_tx_to_rx) * cmath.exp(1j * phase)
+                if float(np.linalg.norm(field_t)) > 1e-6:
+                    _push((d_los + extra_m) / C_LIGHT_MPS, amp * cmath.exp(-1j * two_pi_fc * d_los / C_LIGHT_MPS), INTERACTION_TRANSMISSION, 0.5 * (p_tx + p_rx), u_tx_to_rx, u_rx_to_tx, tuple(int(mesh.plane_id[ti]) for ti in wall_tris))
 
         # 2. 1st-order finite-facet specular reflections
         n_grp = mesh.grp_normal.shape[0]
         if self.include_specular and self.max_depth >= 1 and n_grp > 0:
-            if n_grp > 80:  # noqa: PLR2004
+            if n_grp > 80:
                 mid = 0.5 * (p_tx + p_rx)
                 grp_c = 0.5 * (mesh.grp_aabb_min + mesh.grp_aabb_max)
                 gd = np.linalg.norm(grp_c - mid[None, :], axis=1)
@@ -921,7 +1133,8 @@ class GeometricRTChannelProvider:
                 n_g = n_s[row_i]
                 p_img = p_img_s[row_i]
                 p_hit = p_hit_s[row_i]
-                if not _point_in_plane_group(mesh, g_i, p_hit):
+                tri = _triangle_at_point(mesh, g_i, p_hit)
+                if tri < 0:
                     continue
                 h1, _ = _segment_triangle_hits(mesh, p_tx, p_hit, ignore_plane_ids=(g_i,))
                 if h1.size > 0:
@@ -934,14 +1147,8 @@ class GeometricRTChannelProvider:
                 k_tx_r = (p_hit - p_tx) / max(1e-9, float(np.linalg.norm(p_hit - p_tx)))
                 k_rx_r = (p_hit - p_rx) / max(1e-9, float(np.linalg.norm(p_hit - p_rx)))
                 cos_th = abs(float(np.dot(k_tx_r, n_g)))
-                r_coeff = _fresnel_reflection(
-                    cos_th,
-                    float(mesh.grp_eps_r[g_i]),
-                    float(mesh.grp_sigma[g_i]),
-                    carrier_hz,
-                    polarization=pol,
-                )
-                rho_s = rayleigh_roughness_factor(cos_th, self.surface_roughness_m, carrier_hz) if self.surface_roughness_m > 0.0 else 1.0
+                r_coeff = _receive(*_bounce(_launch(k_tx_r), k_tx_r, tri))
+                rho_s = _smoothness(k_tx_r, tri)
                 amp_r = (lam / (4.0 * math.pi * max(1e-6, d_ref))) * r_coeff * rho_s
                 _push(tau_r, amp_r * cmath.exp(-1j * two_pi_fc * tau_r), INTERACTION_SPECULAR_1, p_hit, k_tx_r, k_rx_r, (g_i,))
                 # Optional deterministic Lambertian diffuse scatter component around rough specular facet
@@ -950,7 +1157,7 @@ class GeometricRTChannelProvider:
                     tau_df = tau_r + d_diff_off / C_LIGHT_MPS
                     s_amp = self.diffuse_scattering_coeff * math.sqrt(max(0.0, 1.0 - rho_s * rho_s) + 0.08) * max(0.15, cos_th)
                     amp_df = (lam / (4.0 * math.pi * max(1e-6, d_ref + d_diff_off))) * r_coeff * s_amp
-                    _push(tau_df, amp_df * cmath.exp(-1j * two_pi_fc * tau_df), INTERACTION_DIFFUSE, p_hit, k_tx_r, k_rx_r, (g_i,))
+                    _push(tau_df, amp_df * cmath.exp(-1j * two_pi_fc * tau_df), INTERACTION_DIFFUSE, p_hit, k_tx_r, k_rx_r, (g_i,), key=("facet",))
 
         # 3. Optional 2nd-order finite-facet specular reflections (with fast same-side pre-culling)
         if self.include_specular and self.max_depth >= 2 and n_grp >= 2:
@@ -986,11 +1193,9 @@ class GeometricRTChannelProvider:
                         continue
                     n_b = mesh.grp_normal[gb_i]
                     d_b = float(mesh.grp_d[gb_i])
-                    if abs(float(np.dot(n_a, n_b))) > 0.999:
-                        continue
                     # Fast plane-center same-side pre-cull before expensive mirror/triangle intersection
                     s_gb_to_a = float(np.dot(n_a, grp_centers[gb_i])) - d_a
-                    if s_tx_a * s_gb_to_a <= -float(np.linalg.norm(mesh.grp_aabb_max[gb_i] - mesh.grp_aabb_min[gb_i])):
+                    if math.copysign(1.0, s_tx_a) * s_gb_to_a <= -0.5 * float(np.linalg.norm(mesh.grp_aabb_max[gb_i] - mesh.grp_aabb_min[gb_i])):
                         continue
                     p_tx_ab = self._mirror_point(p_tx_a, n_b, d_b)
                     vec_b = p_rx - p_tx_ab
@@ -1001,7 +1206,8 @@ class GeometricRTChannelProvider:
                     if not (1e-6 < tb < 1.0 - 1e-6):
                         continue
                     p_b = p_tx_ab + tb * vec_b
-                    if not _point_in_plane_group(mesh, gb_i, p_b):
+                    tri_b = _triangle_at_point(mesh, gb_i, p_b)
+                    if tri_b < 0:
                         continue
                     vec_a = p_b - p_tx_a
                     den_a = float(np.dot(n_a, vec_a))
@@ -1011,7 +1217,8 @@ class GeometricRTChannelProvider:
                     if not (1e-6 < ta < 1.0 - 1e-6):
                         continue
                     p_a = p_tx_a + ta * vec_a
-                    if not _point_in_plane_group(mesh, ga_i, p_a):
+                    tri_a = _triangle_at_point(mesh, ga_i, p_a)
+                    if tri_a < 0:
                         continue
                     if s_tx_a * (float(np.dot(n_a, p_b)) - d_a) <= 1e-12:
                         continue
@@ -1026,115 +1233,32 @@ class GeometricRTChannelProvider:
                     d_2 = float(np.linalg.norm(p_a - p_tx) + np.linalg.norm(p_b - p_a) + np.linalg.norm(p_rx - p_b))
                     tau_2 = d_2 / C_LIGHT_MPS
                     inc_a = (p_a - p_tx) / max(1e-9, float(np.linalg.norm(p_a - p_tx)))
-                    inc_b = (p_b - p_a) / max(1e-9, float(np.linalg.norm(p_b - p_a)))
                     k_rx_2 = (p_b - p_rx) / max(1e-9, float(np.linalg.norm(p_b - p_rx)))
-                    r_a = _fresnel_reflection(abs(float(np.dot(inc_a, n_a))), float(mesh.grp_eps_r[ga_i]), float(mesh.grp_sigma[ga_i]), carrier_hz, pol)
-                    r_b = _fresnel_reflection(abs(float(np.dot(inc_b, n_b))), float(mesh.grp_eps_r[gb_i]), float(mesh.grp_sigma[gb_i]), carrier_hz, pol)
-                    amp_2 = (lam / (4.0 * math.pi * max(1e-6, d_2))) * r_a * r_b
+                    field_a, k_ab = _bounce(_launch(inc_a), inc_a, tri_a)
+                    r_ab = _receive(*_bounce(field_a, k_ab, tri_b)) * _smoothness(inc_a, tri_a) * _smoothness(k_ab, tri_b)
+                    amp_2 = (lam / (4.0 * math.pi * max(1e-6, d_2))) * r_ab
                     _push(tau_2, amp_2 * cmath.exp(-1j * two_pi_fc * tau_2), INTERACTION_SPECULAR_2, 0.5 * (p_a + p_b), inc_a, k_rx_2, (ga_i, gb_i))
 
-        # 4. Single-edge / multi-km Deygout knife-edge diffraction when LOS is blocked
-        if self.include_diffraction and los_blocked and (mesh.edge_a.shape[0] > 0 or curved_bulge_pt is not None):
-            blocked_objs = set(int(o) for o in mesh.object_id[hit_idx]) if hit_idx.size > 0 else set()
-            best_diff: tuple[float, complex, np.ndarray] | None = None
-            best_diff_pwr = -1.0
-            if curved_bulge_pt is not None:
-                d1 = float(np.linalg.norm(curved_bulge_pt - p_tx))
-                d2 = float(np.linalg.norm(p_rx - curved_bulge_pt))
-                d_diff = d1 + d2
-                delta_d = max(0.0, d_diff - d_los)
-                nu = math.sqrt(max(0.0, 2.0 * delta_d / lam))
-                ke_gain = _knife_edge_gain(nu)
+        # 4. Diffraction over the obstacles in front of the direct path
+        if self.include_diffraction and los_blocked:
+            found = None
+            solid = hit_idx[~mesh.is_terrain[hit_idx]]
+            if solid.size > 0 and curved_bulge_pt is None:
+                found = _diffract_over_objects(mesh, p_tx, p_rx, lam, np.unique(mesh.object_id[solid]))
+            if found is None and (curved_bulge_pt is not None or solid.size < hit_idx.size):
+                found = _diffract_over_terrain(mesh, p_tx, p_rx, lam, re_m, curved_bulge_pt)
+            if found is not None:
+                d_diff, gain, q_pts, edge_ids = found
                 tau_d = d_diff / C_LIGHT_MPS
-                amp_d = (lam / (4.0 * math.pi * max(1e-6, d_diff))) * ke_gain
-                best_diff = (tau_d, amp_d * cmath.exp(-1j * two_pi_fc * tau_d), curved_bulge_pt)
-                best_diff_pwr = abs(amp_d) ** 2
-            if best_diff is None and mesh.edge_a.shape[0] <= 800:  # noqa: PLR2004
-                for e_i in range(mesh.edge_a.shape[0]):
-                    if int(mesh.edge_obj_id[e_i]) not in blocked_objs:
-                        continue
-                    ea = mesh.edge_a[e_i]
-                    eb = mesh.edge_b[e_i]
-                    if max(float(ea[2]), float(eb[2])) <= min(float(p_tx[2]), float(p_rx[2])) - 1.0:
-                        continue
-                    _, t_l, h_signed, pe = _closest_approach_on_edge_to_los(p_tx, p_rx, ea, eb)
-                    if not (0.01 < t_l < 0.99):
-                        continue
-                    is_horiz_edge = abs(float(ea[2] - eb[2])) < 0.5
-                    is_vert_edge = abs(float(ea[0] - eb[0])) < 0.5 and abs(float(ea[1] - eb[1])) < 0.5
-                    if is_horiz_edge and h_signed <= -1e-3:
-                        continue
-                    if not is_horiz_edge and not is_vert_edge and h_signed <= -1e-3:
-                        continue
-                    lift = np.array([0.0, 0.0, 0.05]) if is_horiz_edge else (pe - (p_tx + t_l * (p_rx - p_tx)))
-                    lift_norm = float(np.linalg.norm(lift))
-                    pe_chk = pe + (0.05 * lift / lift_norm if lift_norm > 1e-6 else np.zeros(3))
-                    d1 = float(np.linalg.norm(pe - p_tx))
-                    d2 = float(np.linalg.norm(p_rx - pe))
-                    if d1 < 0.5 or d2 < 0.5:
-                        continue
-                    if _segment_triangle_hits(mesh, p_tx, pe_chk, t_eps=1e-4)[0].size > 0:
-                        continue
-                    if _segment_triangle_hits(mesh, pe_chk, p_rx, t_eps=1e-4)[0].size > 0:
-                        continue
-                    d_diff = d1 + d2
-                    delta_d = max(0.0, d_diff - d_los)
-                    nu = math.sqrt(max(0.0, 2.0 * delta_d / lam))
-                    if h_signed < 0.0 and is_horiz_edge:
-                        nu = -nu
-                    ke_gain = _knife_edge_gain(nu)
-                    tau_d = d_diff / C_LIGHT_MPS
-                    amp_d = (lam / (4.0 * math.pi * d_diff)) * ke_gain
-                    pwr = abs(amp_d) ** 2
-                    if pwr > best_diff_pwr:
-                        best_diff_pwr = pwr
-                        best_diff = (tau_d, amp_d * cmath.exp(-1j * two_pi_fc * tau_d), pe)
-
-            if best_diff is None and (hit_idx.size > 0 and np.any(mesh.is_terrain[hit_idx])):
-                v_xy = p_rx[:2] - p_tx[:2]
-                v_len = float(np.linalg.norm(v_xy))
-                if v_len > 1e-3:
-                    best_z = -1e18
-                    best_pe: np.ndarray | None = None
-                    for e_i in range(mesh.edge_a.shape[0]):
-                        if not mesh.edge_is_terrain[e_i]:
-                            continue
-                        ea = mesh.edge_a[e_i]
-                        eb = mesh.edge_b[e_i]
-                        w_xy = eb[:2] - ea[:2]
-                        denom_2d = float(v_xy[0] * w_xy[1] - v_xy[1] * w_xy[0])
-                        if abs(denom_2d) < 1e-9:
-                            continue
-                        d0 = ea[:2] - p_tx[:2]
-                        t_l = float((d0[0] * w_xy[1] - d0[1] * w_xy[0]) / denom_2d)
-                        s_e = float((d0[0] * v_xy[1] - d0[1] * v_xy[0]) / denom_2d)
-                        if 0.01 < t_l < 0.99 and -1e-6 <= s_e <= 1.0 + 1e-6:
-                            pe = ea + s_e * (eb - ea)
-                            if pe[2] > best_z:
-                                best_z = float(pe[2])
-                                best_pe = pe
-                    if best_pe is not None:
-                        d1 = float(np.linalg.norm(best_pe - p_tx))
-                        d2 = float(np.linalg.norm(p_rx - best_pe))
-                        d_diff = d1 + d2
-                        delta_d = max(0.0, d_diff - d_los)
-                        nu = math.sqrt(max(0.0, 2.0 * delta_d / lam))
-                        ke_gain = _knife_edge_gain(nu)
-                        tau_d = d_diff / C_LIGHT_MPS
-                        amp_d = (lam / (4.0 * math.pi * max(1e-6, d_diff))) * ke_gain
-                        best_diff = (tau_d, amp_d * cmath.exp(-1j * two_pi_fc * tau_d), best_pe)
-
-            if best_diff is not None:
-                pe_d = best_diff[2]
-                k_tx_d = (pe_d - p_tx) / max(1e-9, float(np.linalg.norm(pe_d - p_tx)))
-                k_rx_d = (pe_d - p_rx) / max(1e-9, float(np.linalg.norm(pe_d - p_rx)))
-                _push(best_diff[0], best_diff[1], INTERACTION_DIFFRACTION, pe_d, k_tx_d, k_rx_d, ())
+                amp_d = same_basis * gain * lam / (4.0 * math.pi * d_los)
+                k_tx_d, k_rx_d = (q_pts[0] - p_tx) / _dist(p_tx, q_pts[0]), (q_pts[-1] - p_rx) / _dist(p_rx, q_pts[-1])
+                _push(tau_d, amp_d * cmath.exp(-1j * two_pi_fc * tau_d), INTERACTION_DIFFRACTION, q_pts[0], k_tx_d, k_rx_d, (), key=("edge", *edge_ids))
 
         # 5. Bistatic point/diffuse clutter & optional moving scatterers
         if diffuse_scatterers:
             ep_f = float(epoch_s)
             denom_4pi = (4.0 * math.pi) ** 1.5
-            for sc in diffuse_scatterers:
+            for sc_i, sc in enumerate(diffuse_scatterers):
                 p_sc0 = np.asarray(sc.get("pos_enu_m", (0.0, 0.0, 0.0)), dtype=np.float64)
                 v_sc = np.asarray(sc.get("vel_enu_mps", (0.0, 0.0, 0.0)), dtype=np.float64)
                 p_sc = p_sc0 + v_sc * ep_f
@@ -1148,15 +1272,16 @@ class GeometricRTChannelProvider:
                 if _segment_triangle_hits(mesh, p_sc, p_rx, t_eps=1e-3)[0].size > 0:
                     continue
                 tau_sc = (d1 + d2) / C_LIGHT_MPS
-                amp_sc = (lam / (denom_4pi * max(1.0, d1 * d2))) * math.sqrt(rcs_m2)
+                amp_sc = same_basis * (lam / (denom_4pi * max(1.0, d1 * d2))) * math.sqrt(rcs_m2)
                 k_tx_s = (p_sc - p_tx) / d1
                 k_rx_s = (p_sc - p_rx) / d2
-                _push(tau_sc, amp_sc * cmath.exp(-1j * two_pi_fc * tau_sc), INTERACTION_DIFFUSE, p_sc, k_tx_s, k_rx_s, ())
+                _push(tau_sc, amp_sc * cmath.exp(-1j * two_pi_fc * tau_sc), INTERACTION_DIFFUSE, p_sc, k_tx_s, k_rx_s, (),
+                      key=("scatterer", sc_i), sc_rate=float(np.dot(v_sc, k_tx_s + k_rx_s)) / C_LIGHT_MPS)
 
         if not raw_paths:
             return []
 
-        dedup: list[tuple[float, complex, int, np.ndarray, np.ndarray, np.ndarray, tuple[int, ...]]] = []
+        dedup: list[tuple[float, complex, int, np.ndarray, np.ndarray, np.ndarray, tuple[int, ...], int, float]] = []
         for item in raw_paths:
             tau_p, _coef_p, kind_p, hp = item[0], item[1], item[2], item[3]
             dup = False
@@ -1176,7 +1301,7 @@ class GeometricRTChannelProvider:
         selected.sort(key=lambda p: p[0])
 
         out: list[dict[str, Any]] = []
-        for tau_p, coef_p, kind_p, hp, k_tx, k_rx, pids in selected:
+        for tau_p, coef_p, kind_p, hp, k_tx, k_rx, pids, path_id, sc_rate in selected:
             aoa_az, aoa_el = _dir_to_az_el_deg(k_rx)
             aod_az, aod_el = _dir_to_az_el_deg(k_tx)
             out.append({
@@ -1189,20 +1314,12 @@ class GeometricRTChannelProvider:
                 "aoa_el_deg": round(float(aoa_el), 3),
                 "aod_az_deg": round(float(aod_az), 3),
                 "aod_el_deg": round(float(aod_el), 3),
+                "path_id": path_id,
+                "scatterer_delay_rate": sc_rate,
+                "departure_enu": tuple(float(v) for v in k_tx),
+                "arrival_enu": tuple(float(v) for v in k_rx),
             })
         return out
-
-    def _solve_pair(
-        self,
-        mesh: _TriangleMeshCache,
-        p_tx: np.ndarray,
-        p_rx: np.ndarray,
-        carrier_hz: float,
-        tx_pol: str,
-        rx_pol: str,
-    ) -> list[tuple[float, complex, int]]:
-        recs = self._solve_pair_detailed(mesh, p_tx, p_rx, carrier_hz, tx_pol, rx_pol)
-        return [(r["delay_s"], r["coeff"], r["interaction"]) for r in recs]
 
     def solve_with_details(
         self,
@@ -1247,14 +1364,15 @@ class GeometricRTChannelProvider:
                 )
                 row.append(paths)
                 details[(rx.entity_id, tx.entity_id)] = paths
-                if len(paths) > max_p:
-                    max_p = len(paths)
+                max_p = max(max_p, len(paths))
             per_pair.append(row)
 
         delays = np.zeros((n_rx, 1, n_tx, 1, max_p), dtype=np.float64)
         coeffs = np.zeros((n_rx, 1, n_tx, 1, max_p), dtype=np.complex128)
         valid = np.zeros((n_rx, 1, n_tx, 1, max_p), dtype=bool)
         interactions = np.full((1, n_rx, 1, n_tx, 1, max_p), -1, dtype=np.int32)
+        path_ids = np.full((n_rx, 1, n_tx, 1, max_p), -1, dtype=np.int64)
+        delay_rate = np.zeros((n_rx, 1, n_tx, 1, max_p), dtype=np.float64)
 
         for r_i in range(n_rx):
             for t_i in range(n_tx):
@@ -1263,6 +1381,10 @@ class GeometricRTChannelProvider:
                     coeffs[r_i, 0, t_i, 0, p_i] = rec["coeff"]
                     valid[r_i, 0, t_i, 0, p_i] = True
                     interactions[0, r_i, 0, t_i, 0, p_i] = rec["interaction"]
+                    path_ids[r_i, 0, t_i, 0, p_i] = rec["path_id"]
+                    # By Fermat's principle only endpoint (and scatterer) motion along the ray changes path length
+                    closing = float(np.dot(rec["departure_enu"], transmitters[t_i].velocity_enu_mps) + np.dot(rec["arrival_enu"], receivers[r_i].velocity_enu_mps))
+                    delay_rate[r_i, 0, t_i, 0, p_i] = rec["scatterer_delay_rate"] - closing / C_LIGHT_MPS
 
         cache_payload = json.dumps(
             {
@@ -1272,8 +1394,11 @@ class GeometricRTChannelProvider:
                 "max_depth": self.max_depth,
                 "flags": [self.include_los, self.include_specular, self.include_diffraction, self.include_transmission],
                 "shadow": [self.shadow_fading_std_db, self.shadow_corr_dist_m],
-                "tx": [(t.position_enu_m, t.antenna_pattern) for t in transmitters],
-                "rx": [(r.position_enu_m, r.antenna_pattern) for r in receivers],
+                "limits": [self.max_transmission_walls, self.max_second_order_planes, self.max_specular_planes, self.max_paths_per_link, self.min_rel_power_db],
+                "model": [self.cross_pol_isolation_db, self.earth_curvature_k, self.surface_roughness_m, repr(self.atmosphere)],
+                "diffuse": [self.enable_lambertian_diffuse, self.diffuse_scattering_coeff, self.max_diffuse_taps],
+                "tx": [(t.position_enu_m, t.velocity_enu_mps, t.antenna_pattern, t.polarization) for t in transmitters],
+                "rx": [(r.position_enu_m, r.velocity_enu_mps, r.antenna_pattern, r.polarization) for r in receivers],
             },
             sort_keys=True,
         ).encode("utf-8")
@@ -1289,9 +1414,11 @@ class GeometricRTChannelProvider:
             valid=valid,
             interactions=interactions,
             backend=self.provider_name,
-            backend_versions={"geometric_rt": "2.0.0", "numpy": np.__version__},
+            backend_versions={"geometric_rt": "3.0.0", "numpy": np.__version__},
             includes_carrier_phase=True,
             cache_digest=digest,
+            path_ids=path_ids,
+            delay_rate=delay_rate,
         )
         return table, details
 
@@ -1314,22 +1441,15 @@ def resolve_rt_provider(
     *,
     prefer_sionna: bool = False,
     **kwargs: Any,
-) -> GeometricRTChannelProvider | Any:
+) -> GeometricRTChannelProvider | SionnaRTChannelProvider:
     """Instantiate either :class:`GeometricRTChannelProvider` or :class:`SionnaRTChannelProvider`."""
     b = str(backend).strip().lower()
     if b == "geometric":
         return GeometricRTChannelProvider(**kwargs)
     if b == "sionna":
-        from torchsig.geo.channels.sionna_rt import SionnaRTChannelProvider
-
         return SionnaRTChannelProvider(**kwargs)
     if b != "auto":
         raise ValueError(f"Unknown raytracing backend {backend!r}; expected 'auto', 'geometric', or 'sionna'")
-    if prefer_sionna:
-        import importlib.util
-
-        if all(importlib.util.find_spec(m) is not None for m in ("sionna", "mitsuba", "trimesh")):
-            from torchsig.geo.channels.sionna_rt import SionnaRTChannelProvider
-
-            return SionnaRTChannelProvider(**kwargs)
+    if prefer_sionna and all(importlib.util.find_spec(m) is not None for m in ("sionna", "mitsuba", "trimesh")):
+        return SionnaRTChannelProvider(**kwargs)
     return GeometricRTChannelProvider(**kwargs)

@@ -69,6 +69,17 @@ class TransmitterProfile:
     AM/AM + AM/PM PA nonlinearity, third-order IMD, I/Q gain/phase/DC
     imbalance, LO phase noise, and LO frequency drift) so multiple bursts or
     carrier retunes from the same device share consistent hardware signatures.
+
+    This is a light block transform without a sample rate, so several terms are not physical in absolute units:
+
+    * phase noise is white from sample to sample (a synthesiser's falls with offset frequency);
+    * ``lo_drift_ppm`` is the per-sample step of a random phase walk in ppm of the *sample* rate, not of a carrier, and
+      it does not stretch symbol timing;
+    * ramps last a fraction of whatever block is passed, PA saturation and output level follow the block mean, and the
+      DC offset is set against the block's noise floor;
+    * the PA has no memory and the IQ imbalance is the same at every frequency.
+
+    Use :class:`torchsig.transforms.hardware_twin.HardwareTwin` when these matter.
     """
 
     tx_id: str
@@ -163,7 +174,7 @@ class TransmitterProfile:
         rng: np.random.Generator | None = None,
         noise_power_db: float | None = None,
     ) -> np.ndarray:
-        """Apply this transmitter's persistent hardware impairment chain to complex IQ."""
+        """Apply the chain in physical order: IQ modulator, power ramp, PA, then LO phase (which commutes with the PA)."""
         arr = np.asarray(data, dtype=TorchSigComplexDataType)
         if arr.size == 0:
             return arr
@@ -172,6 +183,15 @@ class TransmitterProfile:
 
         iq = arr.reshape(-1).copy()
         n = iq.size
+
+        iq = F.iq_imbalance(
+            iq,
+            amplitude_imbalance=self.iq_amplitude_imbalance_db,
+            phase_imbalance=self.iq_phase_imbalance_rad,
+            dc_offset_db=self.iq_dc_offset_db,
+            dc_offset_phase_rads=self.iq_dc_offset_phase_rad,
+            noise_power_db=noise_power_db,
+        )
 
         if self.ramp_fraction > 0.0 and n >= _MIN_RAMP_SIGNAL_LEN:
             rise_len = min(n // 2, round(n * self.ramp_fraction * (1.0 + self.ramp_asymmetry)))
@@ -194,14 +214,6 @@ class TransmitterProfile:
         if self.imd3_coeff != 0.0:
             iq = F.intermodulation_products(iq, coeffs=np.array([1.0, 0.0, self.imd3_coeff]))
 
-        iq = F.iq_imbalance(
-            iq,
-            amplitude_imbalance=self.iq_amplitude_imbalance_db,
-            phase_imbalance=self.iq_phase_imbalance_rad,
-            dc_offset_db=self.iq_dc_offset_db,
-            dc_offset_phase_rads=self.iq_dc_offset_phase_rad,
-            noise_power_db=noise_power_db,
-        )
         if self.phase_noise_degrees > 0.0:
             iq = F.carrier_phase_noise(iq, phase_noise_degrees=self.phase_noise_degrees, rng=rng)
         if self.lo_drift_ppm > 0.0:

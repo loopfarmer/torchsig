@@ -1,11 +1,12 @@
 """Physics & backwards-compatibility tests for RF limiter nonlinearity & wideband LNA OOB saturation."""
 
+# ruff: noqa: INP001 - the directory has no __init__.py, like its other test
+
 from __future__ import annotations
 
 import math
 
 import numpy as np
-import pytest
 from scipy import signal as sp_signal
 
 from torchsig.receivers import (
@@ -56,7 +57,8 @@ def test_oob_small_signal_cross_compression_matches_oversampled_truth() -> None:
     lna_p1db_dbm = -15.0
     lna_phi_max = 0.20
     g_lin = 10.0 ** (lna_gain_db / 20.0)
-    v_sat = math.sqrt(dbm_to_watts(lna_p1db_dbm + lna_gain_db + 1.0))
+    # tanh(x) / x = 10^(-1/20) at x = 0.612465, so this v_sat puts exactly 1 dB of compression at the rated input level
+    v_sat = math.sqrt(dbm_to_watts(lna_p1db_dbm + lna_gain_db)) / 0.612465
 
     sos = sp_signal.butter(6, 3.0e6, fs=fs_wb, output="sos")
     # Measure linear baseline (no OOB)
@@ -209,4 +211,5 @@ def test_receiver_chain_oob_burst_dual_channel_asymmetry() -> None:
     ).process(iq)
     assert o_lim.frontend_telemetry["limiter_active_fraction"] > 0.25
     env0, mask0 = synthesize_oob_envelope(n, fs, (burst_strong,), channel_index=0, seed=11)
-    assert float(np.mean(mask0)) > 0.25 and float(np.max(env0)) > 0.0
+    assert float(np.mean(mask0)) > 0.25
+    assert float(np.max(env0)) > 0.0

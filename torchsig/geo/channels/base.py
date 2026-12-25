@@ -81,6 +81,10 @@ class PathTable:
       - ``coeff``: complex baseband path gain ``sqrt(P_rx_iso / P_tx_eirp)`` already containing
         the carrier phase factor ``exp(-j * 2 * pi * carrier_hz * delay_s)``.
       - ``valid``: boolean mask distinguishing valid rays from padded path slots.
+      - ``path_ids``: optional stable identity of the physical path in each slot (same reflector / edge /
+        scatterer => same ID in every table of the same scene; ``-1`` = padding). Slots are ordered by delay,
+        so slot index alone does NOT identify a path across moving keyframes.
+      - ``delay_rate``: optional ``d(delay)/dt`` [s/s] from endpoint and scatterer velocities.
     """
 
     tx_ids: tuple[str, ...]
@@ -95,11 +99,16 @@ class PathTable:
     backend_versions: dict[str, str] = field(default_factory=dict)
     includes_carrier_phase: bool = True
     cache_digest: str = ""
+    path_ids: np.ndarray | None = None  # int64 (n_rx, n_rx_ant, n_tx, n_tx_ant, n_paths)
+    delay_rate: np.ndarray | None = None  # float64 (n_rx, n_rx_ant, n_tx, n_tx_ant, n_paths)
 
     def __post_init__(self) -> None:
         """Validate 5D PathTable shapes and positive carrier."""
         if self.delay_s.ndim != 5 or self.coeff.shape != self.delay_s.shape or self.valid.shape != self.delay_s.shape:  # noqa: PLR2004
             raise ValueError(f"PathTable tensors must share 5D shape; got delay={self.delay_s.shape}, coeff={self.coeff.shape}, valid={self.valid.shape}")
+        for name, arr in (("path_ids", self.path_ids), ("delay_rate", self.delay_rate)):
+            if arr is not None and arr.shape != self.delay_s.shape:
+                raise ValueError(f"PathTable {name} must match delay_s shape; got {arr.shape} vs {self.delay_s.shape}")
         if self.carrier_hz <= 0.0:
             raise ValueError("carrier_hz must be positive")
 

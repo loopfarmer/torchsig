@@ -1,5 +1,7 @@
 """Portable triangulated propagation scenes (synthetic rural, urban, canyon, and architectural buildings)."""
 
+# ruff: noqa: PLR2004, N806 - geometry thresholds; L, W, H, B are the usual symbols for building dimensions
+
 from __future__ import annotations
 
 import math
@@ -364,7 +366,7 @@ def build_street_scene(
     """Build a portable street-canyon scene with paved roadbed and side building prisms."""
     if street_length_m <= 0.0 or street_width_m <= 0.0:
         raise ValueError("street_length_m and street_width_m must be positive")
-    if len(building_heights_m) < 2:  # noqa: PLR2004
+    if len(building_heights_m) < 2:
         raise ValueError("Provide at least two building heights")
 
     style_spec = get_building_style(building_style) if building_style is not None else None
@@ -546,9 +548,9 @@ def build_wide_area_urban_tdoa_scene(
     vertical_datum: str = "agl",
 ) -> MultiSiteLayout:
     """Build a km-scale multi-site urban TDOA scene with mixed LOS, specular multipath, and NLOS blocks."""
-    if num_sites < 3:  # noqa: PLR2004
+    if num_sites < 3:
         raise ValueError("num_sites must be >= 3")
-    if area_span_m < 200.0:  # noqa: PLR2004
+    if area_span_m < 200.0:
         raise ValueError("area_span_m must be >= 200.0")
     rng = np.random.default_rng(int(seed) & 0xFFFFFFFF)
     ground_mat = get_itu_material("concrete", carrier_hz)
@@ -656,7 +658,7 @@ def build_terrain_valley_tdoa_scene(
     vertical_datum: str = "msl_egm96",
 ) -> MultiSiteLayout:
     """Build a km-scale terrain valley + ridge diffraction TDOA scene with hilltop LOS and valley NLOS sites."""
-    if num_sites < 3:  # noqa: PLR2004
+    if num_sites < 3:
         raise ValueError("num_sites must be >= 3")
     rng = np.random.default_rng(int(seed) & 0xFFFFFFFF)
     gnd_mat = get_itu_material("medium_dry_ground", carrier_hz)
@@ -735,7 +737,7 @@ def build_asymmetric_jammed_tdoa_scene(
     vertical_datum: str = "agl",
 ) -> MultiSiteLayout:
     """Build a multi-site layout with a local interferer 40-100 m from one receiver."""
-    if num_sites < 3:  # noqa: PLR2004
+    if num_sites < 3:
         raise ValueError("num_sites must be >= 3")
     j_idx = int(jammed_site_idx) % int(num_sites)
     rng = np.random.default_rng(int(seed) & 0xFFFFFFFF)
@@ -1063,7 +1065,7 @@ def build_synthetic_urban_scene(
         },
     }
     cfg = district_defaults[d_type]
-    style_list = [get_building_style(s) for s in (building_styles if building_styles else cfg["styles"])]
+    style_list = [get_building_style(s) for s in (building_styles or cfg["styles"])]
     gnd_mat = get_itu_material(cfg["ground"], carrier_hz)
     conc_mat = get_itu_material("concrete", carrier_hz)
     metal_mat = get_itu_material("metal_deck", carrier_hz)
@@ -1500,7 +1502,7 @@ def build_indoor_hallway_scene(
 
 def extract_scene_reflectors(scene: SceneManifest, *, exclude_terrain: bool = True) -> list[dict[str, Any]]:
     """Extract canonical coplanar reflector groups from ``scene`` for Virtual Anchor & SLAM modeling."""
-    from torchsig.geo.channels.geometric_rt import _compile_scene_mesh
+    from torchsig.geo.channels.geometric_rt import _compile_scene_mesh  # noqa: PLC0415 - loads the numba ray tracer only when used
 
     mesh = _compile_scene_mesh(scene)
     out: list[dict[str, Any]] = []
@@ -1769,7 +1771,7 @@ def build_cluttered_urban_scene(
                 "kind": "moving_vehicle",
             })
     if include_diffuse_clutter:
-        for di in range(10):
+        for _ in range(10):
             dx = float(rng.uniform(-160.0, 160.0))
             dy = float(rng.uniform(-160.0, 160.0))
             diffuse_list.append({
@@ -1833,6 +1835,8 @@ def build_synthetic_pcl_c2_scene(
     xs_m = np.linspace(-half, half, 33)
     ys_m = np.linspace(-half, half, 33)
     t_type = str(terrain_type).lower().strip()
+    if t_type not in ("ridge_valley", "open_basin", *_RURAL_TERRAIN_TYPES):
+        raise ValueError(f"Unsupported terrain_type {terrain_type!r}; expected 'ridge_valley', 'open_basin' or one of {_RURAL_TERRAIN_TYPES}")
     if t_type == "ridge_valley":
         xx, yy = np.meshgrid(xs_m, ys_m, indexing="xy")
         # Gentle valley floor around origin + north-west ridge crest (~280 m) creating real P.526 diffraction!
@@ -1840,7 +1844,7 @@ def build_synthetic_pcl_c2_scene(
         hills = 75.0 * np.sin(xx / 2900.0) * np.cos(yy / 3100.0)
         z_m = np.maximum(0.0, 25.0 + ridge + 0.5 * hills)
     else:
-        z_m = _synthetic_terrain_heightfield(t_type if t_type in _RURAL_TERRAINS else "rolling_hills", xs_m, ys_m, span_m=span_m, seed=seed)
+        z_m = _synthetic_terrain_heightfield("basin_ridge" if t_type == "open_basin" else t_type, xs_m, ys_m, span_m=span_m, seed=seed)
 
     gnd_mat = get_itu_material("medium_dry_ground", carrier_hz)
     planes: list[dict[str, Any]] = [_triangulate_dem_plane(f"terrain_pcl_{t_type}", xs_m, ys_m, z_m, gnd_mat)]
