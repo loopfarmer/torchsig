@@ -19,7 +19,6 @@ if TYPE_CHECKING:
 __all__ = ["BistaticFix", "BistaticMeasurement", "bearing_from_snapshot", "bistatic_truth", "locate_target"]
 
 _DISTINCT_M = 100.0
-_MIN_HEIGHT_M = -100.0
 
 
 def bistatic_truth(tx: Trajectory, target: Trajectory, rx: Trajectory, t_s: np.ndarray, carrier_hz: float) -> tuple[np.ndarray, np.ndarray]:
@@ -73,13 +72,21 @@ def locate_target(
     *,
     height_m: tuple[float, float] | None = None,
     max_height_m: float = 15_000.0,
+    min_height_m: float = -100.0,
     search_radius_m: float = 60_000.0,
+    speed_sigma_mps: tuple[float, float] | None = None,
 ) -> BistaticFix:
     """Weighted least-squares position and velocity from at least three bistatic measurements (two with a known height).
 
-    ``height_m = (value, sigma)`` adds an ellipsoidal-height constraint with level flight (vertical rate 0 +- 5 m/s). The search
-    starts from a grid of azimuths, ranges and heights around the first receiver; every distinct minimum within a chi-square of
-    9 of the best one is returned in ``alternatives``, because ellipsoid intersections are often ambiguous.
+    ``height_m = (value, sigma)`` adds an ellipsoidal-height constraint with level flight (vertical rate 0 +- 5 m/s).
+    ``speed_sigma_mps = (horizontal, vertical)`` adds a weak expectation of 0 +- that for the velocity components, which rules out
+    impossible speeds near a station and bounds the velocity where the Dopplers leave it open; it counts in ``chi2`` and the
+    covariance. Low stations hardly see the height of a low target, and without the vertical limit the fit trades a wrong height
+    for a climb that does not exist. With fewer than three Dopplers the velocity is an order of magnitude only.
+
+    The search starts from a grid of azimuths, ranges and heights around the first receiver; every distinct minimum within a
+    chi-square of 9 of the best one is returned in ``alternatives``, because ellipsoid intersections are often ambiguous. Minima
+    below ``min_height_m`` (ellipsoidal) are left out: give the ground's height, under which the mirror image of a low target lies.
     """
     if len(measurements) < (2 if height_m else 3):
         raise ValueError("need at least three bistatic measurements, or two with height_m")
@@ -92,6 +99,7 @@ def locate_target(
     origin = rx[0]
     lla0 = ecef_to_lla(origin)
     axes = enu_rotation(lla0[0], lla0[1])
+    limits = axes / np.repeat(speed_sigma_mps, (2, 1))[:, None] if speed_sigma_mps else None
     speed = 100.0  # scales velocity so that the solver sees comparable columns
 
     def split(state: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -101,6 +109,8 @@ def locate_target(
         p, v = split(state * np.array([1e3, 1e3, 1e3, 1.0, 1.0, 1.0]))
         q, qd = _path(p, v, tx, rx)
         parts = [(q - path) / s_path, (qd - rate) / s_rate]
+        if limits is not None:
+            parts.append(limits @ v)
         if height_m:
             lla = ecef_to_lla(p)
             up = enu_rotation(lla[0], lla[1])[2]
@@ -117,6 +127,8 @@ def locate_target(
             slope += u
             turn += (v - (u @ v)[:, None] * u) / r
         parts = [np.hstack([slope, 0.0 * slope]) / s_path[:, None], np.hstack([turn, slope]) / s_rate[:, None]]
+        if limits is not None:
+            parts.append(np.hstack([np.zeros((3, 3)), limits]))
         if height_m:  # the turning of the local vertical with position (1 / Earth radius) is left out
             lla = ecef_to_lla(p)
             up = enu_rotation(lla[0], lla[1])[2]
@@ -137,7 +149,7 @@ def locate_target(
         fit = least_squares(residual, starts[i], jacobian, method="lm", x_scale="jac", max_nfev=400)
         p, _ = split(fit.x * np.array([1e3, 1e3, 1e3, 1.0, 1.0, 1.0]))
         height = ecef_to_lla(p)[2]
-        if not np.isfinite(fit.cost) or not _MIN_HEIGHT_M <= height <= 1.5 * max_height_m:
+        if not np.isfinite(fit.cost) or not min_height_m <= height <= 1.5 * max_height_m:
             continue
         if all(np.linalg.norm((fit.x - x)[:3]) * 1e3 > _DISTINCT_M for _, x, _ in found) or not found:
             found.append((2.0 * fit.cost, fit.x, fit.jac))

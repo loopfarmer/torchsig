@@ -130,9 +130,22 @@ those of the simple built-in reference receivers with default options and seed 0
   GLONASS G2 (`PUBLISHED_CODE_SIGNALS`). L5S, B2b, B3I, G3, GLONASS L2 CDMA, E6 and L6 still use stand-in codes: they put the right
   power in the right band, but no receiver can track them. Its satellites have correct orbital motion but invented positions, and the
   navigation data is random. Use `protocols.gnss` with `world` orbits for real constellations.
-- **Passive radar.** Three stations alone can give a confident wrong fix, and four-element arrays can give wrong bearings once the
-  direct path has been removed. Low targets with nearly coplanar stations have height errors far beyond the stated covariance.
-  Range walk is not compensated on burst stations (about 11 dB at 400 m/s path rate over 0.2 s).
+- **Passive radar.** `PassiveRadarSite.process` filters out adjacent channels (80 dB, except on 5G bursts, where the receiver band
+  is already the narrower one) and `detect_echoes` models and subtracts up to 16 strong echoes, so that their pilot and sidelobe
+  ghosts are not reported. A DRM+ neighbour 100 kHz away overlaps in band and can still mask targets. Two targets within about one
+  resolution cell are not separated reliably; two equal ones can appear as three. A target 10 dB weaker within the Doppler sweep of
+  a turning one is not reported. Turns that sweep more than 16 Doppler cells per record can give several echoes. Echoes below about
+  8 Hz Doppler, or below two cycles per record, are not reported. `PassiveRadarSite.locate` needs four stations, or three and a
+  fourth in whose clutter notch the target must be hidden. The latter has little redundancy: it is withheld when other echoes of its
+  stations stay unexplained, and can be wrong after a missed echo. A target hidden from two of four stations gets no position. Four
+  echoes with a burst station among them are mixed up in about 2 % of the fixes among three targets, and targets up to about 1 km
+  apart can be mixed up as well. An airliner is longer than the resolution cell of a TV station and can be reported there as two or
+  three echoes; `locate` still gives one fix. The covariance of that fix does not contain the Doppler errors of 0.3 to 0.4 Hz that
+  its length causes, so it is too small. Targets more than 100 m below the site's ground get a wrong position above it. Four-element
+  arrays can give wrong bearings near the illuminator once the direct path has been removed. The height of low targets is poorly
+  known; the covariance shows this, but 3 of 101 simulated fixes still lay far outside it. With fewer than three Dopplers the
+  velocity is an order of magnitude only. The range-Doppler map does not compensate range walk on burst stations (about 11 dB at 400
+  m/s path rate over 0.2 s).
 - **Renderer.** The pass band follows Doppler in steps of 1/64 of the rate, once per 65,536-sample chunk, so levels within about 1 %
   of the band edge are approximate.
 - **Hardware twins.** Device classes use published typical values, not measurements of real units.

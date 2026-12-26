@@ -8,7 +8,7 @@ from torchsig._lazy import lazy_dir, lazy_getattr
 
 _MODULES = {
     "localisation": ("BistaticFix", "BistaticMeasurement", "bearing_from_snapshot", "bistatic_truth", "locate_target"),
-    "processing": ("Detection", "RangeDopplerMap", "cancel_clutter", "detect_targets", "range_doppler"),
+    "processing": ("Detection", "RangeDopplerMap", "cancel_clutter", "channel_filter", "detect_echoes", "detect_targets", "range_doppler"),
 }
 _EXPORTS = {name: (f"{__name__}.{module}", name) for module, names in _MODULES.items() for name in names}
 __all__ = list(_EXPORTS)

@@ -14,9 +14,10 @@ from torchsig.world.epoch import SimEpoch
 from torchsig.world.frames import ecef_to_enu, lla_to_ecef
 from torchsig.world.occlusion import Target, make_target
 from torchsig.world.occlusion.targets import ScatteringCentre
-from torchsig.world.passive_radar import Detection, bistatic_truth
+from torchsig.world.passive_radar import BistaticFix, Detection, bistatic_truth
 from torchsig.world.renderer import knot_spline
 from torchsig.world.scenarios import SERVICES, Illuminator, PassiveRadarSite, StaticClutter
+from torchsig.world.scenarios import passive_radar as scenario
 from torchsig.world.scene import Channel, Receiver, Transmitter, WorldScene
 from torchsig.world.trajectories import WaypointTrajectory, static_lla
 
@@ -190,6 +191,298 @@ def test_association_allows_for_a_velocity_that_burst_stations_do_not_measure():
 def clutter_track(tx: Transmitter, rx: Receiver, spot: np.ndarray, duration_s: float):
     scene = WorldScene(EPOCH, [tx], [rx], duration_s=duration_s, scatter_models=[StaticClutter(spot[None], 1.0)])
     return next(t for t in scene.tracks("t", "r") if t.kind == "clutter")
+
+
+def ideal_echoes(site: PassiveRadarSite, targets: list[Target | WaypointTrajectory], *, notch_hz: float = 10.0) -> dict[str, list[Detection]]:
+    """Error-free detections of every target outside the notch, for a site that has searched all its stations."""
+    out = {}
+    for ill in site.illuminators:
+        tx = site._tx[ill.name]
+        seen = [bistatic_truth(tx.trajectory, t, site.receiver_position, np.zeros(1), tx.carrier_hz) for t in targets]
+        out[ill.name] = [Detection(d[0], f[0], 40.0 - k, 2e-9, 0.05, np.ones(1)) for k, (d, f) in enumerate(seen) if abs(f[0]) >= notch_hz]
+        site._notch_hz[ill.name] = notch_hz
+    return out
+
+
+def four_stations() -> PassiveRadarSite:
+    places = [(-30e3, 8e3), (20e3, -25e3), (5e3, 32e3), (-12e3, -30e3)]
+    return PassiveRadarSite(EPOCH, [Illuminator(f"T{i}", "dvbt", p, carrier_hz=546e6 + 8e6 * i) for i, p in enumerate(places)], clutter_count=0)
+
+
+def hidden_from(site: PassiveRadarSite, name: str) -> WaypointTrajectory:
+    """An aircraft flying along the ellipse of constant path length of one station."""
+    here, ways = (35.10, -100.12), np.radians(np.arange(0.0, 360.0, 0.5))
+    paths = [WaypointTrajectory.at_speed([(*here, 5000.0), (here[0] + 0.05 * np.cos(a), here[1] + 0.06 * np.sin(a), 5000.0)], 150.0) for a in ways]
+    tx = site._tx[name]
+    return min(paths, key=lambda p: abs(bistatic_truth(tx.trajectory, p, site.receiver_position, np.zeros(1), tx.carrier_hz)[1][0]))
+
+
+@pytest.mark.parametrize("name", ["T0", "T2"])
+def test_a_target_hidden_in_the_notch_of_one_station_is_located(name):
+    site = four_stations()
+    hidden, other = hidden_from(site, name), WaypointTrajectory.at_speed([(34.93, -99.88, 3000.0), (34.80, -99.95, 3000.0)], 120.0)
+    for targets in ([hidden], [hidden, other]):
+        detections = ideal_echoes(site, targets)
+        assert [len(d) for n, d in detections.items() if n == name] == [len(targets) - 1]
+        fixes = site.locate(detections)
+        assert len(fixes) == len(targets)
+        for target in targets:
+            p, v = (a[0] for a in target.state_ecef(np.zeros(1)))
+            fix = min(fixes, key=lambda f: np.linalg.norm(f.position_ecef_m - p))
+            assert np.linalg.norm(fix.position_ecef_m - p) < 60.0
+            assert np.linalg.norm(fix.velocity_mps - v) < 10.0
+
+
+def test_three_stations_alone_give_no_fix_unless_asked_for():
+    """They determine the state without redundancy: any three echoes would do."""
+    site = four_stations()
+    detections = ideal_echoes(site, [AIRLINER])
+    assert len(site.locate(detections)) == 1
+    del detections["T3"]
+    assert site.locate(detections) == []
+    assert len(site.locate(detections, min_stations=3)) == 1
+    detections["T3"] = []  # searched without result, although the target would be heard there
+    assert site.locate(detections) == []
+
+
+def random_flights(seed: int, count: int) -> list[WaypointTrajectory]:
+    rng, out = np.random.default_rng(seed), []
+    for _ in range(count):
+        r, at, to = rng.uniform(6e3, 25e3), *rng.uniform(0.0, 2.0 * np.pi, 2)
+        la, lo, h = 35.0 + r * np.cos(at) / 111e3, -100.0 + r * np.sin(at) / 91e3, rng.uniform(1500.0, 9000.0)
+        out.append(WaypointTrajectory.at_speed([(la, lo, h), (la + 0.1 * np.cos(to), lo + 0.12 * np.sin(to), h)], rng.uniform(80.0, 240.0)))
+    return out
+
+
+def fm_stations() -> PassiveRadarSite:
+    return replace(four_stations(), illuminators=[replace(ill, service="fm", carrier_hz=98.1e6 + 0.8e6 * i) for i, ill in enumerate(four_stations().illuminators)])
+
+
+def misses_m(fixes: list[BistaticFix], targets: list[WaypointTrajectory]) -> list[float]:
+    places = [t.state_ecef(np.zeros(1))[0][0] for t in targets]
+    return [min(float(np.linalg.norm(f.position_ecef_m - p)) for p in places) for f in fixes]
+
+
+def test_a_missed_echo_gives_no_fix_from_echoes_of_different_targets(monkeypatch):
+    """Without the check for unexplained echoes this scene has a wrong fix that agrees perfectly with its echoes."""
+    site, targets = fm_stations(), random_flights(5028, 3)
+    detections = ideal_echoes(site, targets, notch_hz=8.0)
+    detections["T3"] = detections["T3"][1:]
+    assert max(misses_m(site.locate(detections), targets), default=0.0) < 1500.0
+    monkeypatch.setattr(scenario, "_without_leftovers", lambda fixes, *_: [fix for fix, _ in fixes])
+    assert max(misses_m(site.locate(detections), targets)) > 1500.0
+
+
+def measured(site: PassiveRadarSite, detections: dict[str, list[Detection]], seed: int) -> dict[str, list[Detection]]:
+    """Echoes with the errors that the site assumes for them."""
+    rng = np.random.default_rng(seed)
+    return {n: [replace(d, delay_s=d.delay_s + site.measurement(n, d).delay_sigma_s * rng.standard_normal(), doppler_hz=d.doppler_hz + 0.1 * rng.standard_normal()) for d in echoes] for n, echoes in detections.items()}
+
+
+def test_four_echoes_with_a_burst_station_among_them_are_not_mixed_up(monkeypatch):
+    """Without a Doppler from the fourth station, a mixture of two targets' echoes fits better than the right ones if it may climb."""
+    net = fm_stations()
+    site = replace(net, illuminators=[*net.illuminators[:3], replace(net.illuminators[3], service="nr_ssb", carrier_hz=3.55e9)])
+    targets = random_flights(40, 3)
+    detections = measured(site, ideal_echoes(site, targets, notch_hz=8.0), 40)
+    assert [len(d) for d in detections.values()] == [3] * 4
+    fixes = site.locate(detections)
+    assert len(fixes) == 3
+    assert max(misses_m(fixes, targets)) < 1000.0
+    monkeypatch.setattr(scenario, "_SPEED_MPS", (200.0, 200.0))
+    assert max(misses_m(site.locate(detections), targets)) > 1000.0
+
+
+def test_the_mirror_image_below_the_ground_of_a_high_site_is_no_fix(monkeypatch):
+    site = replace(four_stations(), origin_lla=(35.0, -100.0, 1600.0))
+    places = {seed: np.random.default_rng(seed) for seed in (30, 41, 82)}
+    for seed, rng in places.items():
+        r, at, to = rng.uniform(6e3, 25e3), *rng.uniform(0.0, 2.0 * np.pi, 2)
+        la, lo, h = 35.0 + r * np.cos(at) / 111e3, -100.0 + r * np.sin(at) / 91e3, 1600.0 + rng.uniform(400.0, 1400.0)
+        target = WaypointTrajectory.at_speed([(la, lo, h), (la + 0.1 * np.cos(to), lo + 0.12 * np.sin(to), h)], 70.0)
+        detections = measured(site, ideal_echoes(site, [target]), seed)
+        (fix,) = site.locate(detections)
+        assert misses_m([fix], [target])[0] < 300.0
+        assert not fix.alternatives
+        with monkeypatch.context() as patch:
+            patch.setattr(scenario, "_BELOW_GROUND_M", 1700.0)
+            (mirror,) = site.locate(detections)
+        assert mirror.lla[2] < 1000.0
+
+
+def test_the_height_error_of_a_low_target_is_covered_by_its_covariance(monkeypatch):
+    """Free to climb at any rate, the fit is 200 m off here and claims a few metres."""
+    site, low = four_stations(), {}
+    for seed in (3, 8, 14, 30, 96):
+        rng = np.random.default_rng(seed)
+        r, at, to = rng.uniform(6e3, 25e3), *rng.uniform(0.0, 2.0 * np.pi, 2)
+        la, lo, h = 35.0 + r * np.cos(at) / 111e3, -100.0 + r * np.sin(at) / 91e3, 300.0 + rng.uniform(150.0, 400.0)
+        target = WaypointTrajectory.at_speed([(la, lo, h), (la + 0.1 * np.cos(to), lo + 0.12 * np.sin(to), h)], 70.0)
+        low[seed] = target, measured(site, ideal_echoes(site, [target]), seed)
+
+    def worst() -> float:
+        out = []
+        for target, detections in low.values():
+            (fix,) = site.locate(detections)
+            miss = fix.position_ecef_m - target.state_ecef(np.zeros(1))[0][0]
+            out.append(miss @ np.linalg.solve(fix.covariance[:3, :3], miss))
+        return max(out)
+
+    assert worst() < 16.3  # exceeded by one fix in a thousand
+    monkeypatch.setattr(scenario, "_SPEED_MPS", (200.0, 200.0))
+    assert worst() > 1000.0
+
+
+def test_a_steeply_climbing_target_is_located():
+    site = four_stations()
+    target = WaypointTrajectory.at_speed([(35.08, -100.10, 3000.0), (35.12, -100.02, 6500.0)], 200.0)
+    velocity = target.state_ecef(np.zeros(1))[1][0]
+    (fix,) = site.locate(measured(site, ideal_echoes(site, [target]), 1))
+    assert misses_m([fix], [target])[0] < 60.0
+    assert np.linalg.norm(fix.velocity_mps - velocity) < 10.0
+
+
+def split_echoes(detections: dict[str, list[Detection]], names: list[str], seed: int) -> dict[str, list[Detection]]:
+    """A second, weaker echo 16 to 35 m of path from each one of the given stations, as from the other end of an airliner."""
+    rng = np.random.default_rng(seed)
+    return {
+        n: [e for d in echoes for e in (d, replace(d, delay_s=d.delay_s + rng.choice([-1, 1]) * rng.uniform(5.3e-8, 1.18e-7), doppler_hz=d.doppler_hz + rng.uniform(-0.7, 0.7), snr_db=d.snr_db - 3.0))]
+        if n in names
+        else echoes
+        for n, echoes in detections.items()
+    }
+
+
+@pytest.mark.parametrize("seed", [0, 1, 2, 3])
+def test_an_airliner_with_two_echoes_at_every_station_gets_one_fix(seed):
+    site, targets = four_stations(), random_flights(seed, 1)
+    detections = split_echoes(measured(site, ideal_echoes(site, targets, notch_hz=8.0), seed), ["T0", "T1", "T2", "T3"], seed)
+    (fix,) = site.locate(detections)
+    assert misses_m([fix], targets)[0] < 200.0
+
+
+@pytest.mark.parametrize("name", ["T0", "T2"])
+def test_a_second_echo_of_a_target_does_not_count_as_unexplained(name):
+    site = four_stations()
+    target = hidden_from(site, name)
+    detections = ideal_echoes(site, [target], notch_hz=8.0)
+    (fix,) = site.locate(split_echoes(detections, ["T1"], 1))
+    assert misses_m([fix], [target])[0] < 200.0
+
+
+def test_a_target_beyond_the_strongest_echoes_is_found_once_the_others_are_taken():
+    """Heard by four of five stations only, it is the third strongest everywhere and the search starts with two."""
+    places = [(-30e3, 8e3), (20e3, -25e3), (5e3, 32e3), (-12e3, -30e3), (33e3, 9e3)]
+    site = PassiveRadarSite(EPOCH, [Illuminator(f"T{i}", "dvbt", p, carrier_hz=546e6 + 8e6 * i) for i, p in enumerate(places)], clutter_count=0)
+    targets = random_flights(4, 3)
+    detections = {n: [replace(d, snr_db=40.0 - 5.0 * i) for i, d in enumerate(echoes)] for n, echoes in ideal_echoes(site, targets).items()}
+    for missed in detections:
+        heard = {n: echoes[:2] if n == missed else echoes for n, echoes in detections.items()}
+        fixes = site.locate(heard, strongest=2)
+        assert len(fixes) == 3
+        assert max(misses_m(fixes, targets)) < 60.0
+
+
+def test_a_target_heard_by_all_of_many_stations_costs_few_fits(monkeypatch):
+    places = [(-30e3, 8e3), (20e3, -25e3), (5e3, 32e3), (-12e3, -30e3), (33e3, 9e3), (25e3, 20e3)]
+    site = PassiveRadarSite(EPOCH, [Illuminator(f"T{i}", "dvbt", p, carrier_hz=546e6 + 8e6 * i) for i, p in enumerate(places)], clutter_count=0)
+    targets, calls, fit = random_flights(4, 2), [], scenario._fit
+    monkeypatch.setattr(scenario, "_fit", lambda *a: calls.append(1) or fit(*a))
+    fixes = site.locate(ideal_echoes(site, targets))
+    assert max(misses_m(fixes, targets)) < 60.0
+    assert len(fixes) == 2
+    assert len(calls) < 30  # all 20 triples of stations would take over 100
+
+
+def test_disputed_pairings_are_dropped_and_undisputed_ones_kept():
+    def candidate(chi2: float, *echoes: int) -> tuple[BistaticFix, tuple[tuple[str, int], ...]]:
+        return BistaticFix(np.zeros(3), np.zeros(3), np.eye(6), chi2, ()), tuple((f"T{i}", k) for i, k in enumerate(echoes))
+
+    clear, one, two = candidate(1.0, 2, 2, 2), candidate(2.0, 0, 0, 0), candidate(2.0, 1, 1, 1)
+    mixed = [candidate(1.0, 0, 1, 0), candidate(4.0, 1, 0, 1)]
+    assert scenario._undisputed([clear, one, two]) == [clear, one, two]
+    assert scenario._undisputed([clear, one, two, *mixed]) == [clear]
+    worse = [candidate(9.0, 0, 1, 0), candidate(9.0, 1, 0, 1)]
+    assert scenario._undisputed([clear, one, two, *worse]) == [clear, one, two]  # the mixtures explain the echoes clearly worse
+    assert scenario._undisputed([]) == []
+
+
+def test_an_ambiguous_fix_from_three_echoes_is_not_confirmed_by_silence(monkeypatch):
+    site = four_stations()
+    detections = ideal_echoes(site, [hidden_from(site, "T0")])
+    assert len(site.locate(detections)) == 1
+    unique = scenario._fit
+    monkeypatch.setattr(scenario, "_fit", lambda *a: None if (fix := unique(*a)) is None else replace(fix, alternatives=(np.zeros(3),)))
+    assert site.locate(detections) == []
+
+
+def test_silence_does_not_confirm_echoes_of_a_burst_station():
+    """Its Doppler is ambiguous, so three delays, two Dopplers and one notch do not exceed the six unknowns."""
+    net = four_stations()
+    site = replace(net, illuminators=[*net.illuminators[:3], replace(net.illuminators[3], service="nr_ssb", carrier_hz=3.55e9)])
+    for seed in range(3):
+        detections = ideal_echoes(site, random_flights(seed, 1))
+        detections["T0"] = []
+        assert site.locate(detections) == []
+
+
+def test_fixes_of_a_larger_network_are_ordered_by_the_stations_that_heard_them():
+    places = [(-30e3, 8e3), (20e3, -25e3), (5e3, 32e3), (-12e3, -30e3), (33e3, 9e3)]
+    site = PassiveRadarSite(EPOCH, [Illuminator(f"T{i}", "dvbt", p, carrier_hz=546e6 + 8e6 * i) for i, p in enumerate(places)], clutter_count=0)
+    targets = random_flights(4, 2)
+    detections = ideal_echoes(site, targets)
+    assert [len(d) for d in detections.values()] == [2] * 5
+    detections["T4"] = detections["T4"][1:]  # the first target is heard by four stations, the second by five
+    fixes = site.locate(detections)
+    assert len(fixes) == 2
+    first, second = (np.linalg.norm(f.position_ecef_m - targets[i].state_ecef(np.zeros(1))[0][0]) for f, i in zip(fixes, (1, 0), strict=True))
+    assert max(first, second) < 60.0
+    assert len(site.locate(detections, min_stations=5)) == 1
+
+
+def test_a_station_whose_notch_hides_the_target_counts_as_one_that_confirms_it():
+    net = four_stations()
+    site = replace(net, illuminators=[*net.illuminators, Illuminator("T4", "dvbt", (33e3, 9e3), carrier_hz=578e6)])
+    detections = ideal_echoes(site, [hidden_from(site, "T4")])
+    assert [len(d) for d in detections.values()] == [1, 1, 1, 1, 0]
+    assert len(site.locate(detections, min_stations=5)) == 1
+    assert site.locate(detections, min_stations=5, notch_hz={}) == []
+
+
+def test_locate_takes_the_notch_of_another_record():
+    """A shorter record has a wider notch than the one that was processed last."""
+    site = four_stations()
+    detections = ideal_echoes(site, [hidden_from(site, "T2")], notch_hz=40.0)
+    site._notch_hz.clear()
+    assert site.locate(detections) == []
+    assert len(site.locate(detections, notch_hz=dict.fromkeys(detections, 40.0))) == 1
+
+
+def test_a_neighbour_disturbs_neither_detection_nor_bearing_of_an_array():
+    """Its leakage comes from one direction, so the elements' powers do not average out."""
+    ills = [Illuminator("A", "fm", (-30e3, 8e3), carrier_hz=98.1e6), Illuminator("B", "fm", (7e3, -6e3), carrier_hz=98.3e6)]
+    target = corner_reflector([(35.08, -100.10, 5000.0), (35.20, -99.9, 5000.0)], 180.0, 100.0)
+    site = PassiveRadarSite(EPOCH, ills, [target], array=ArrayGeometry.uca(6, 1.2), clutter_count=2)
+    scene = site.scene(duration_s=0.3)
+    (echo,) = site.process(scene, "A")
+    here = target.trajectory.state_ecef(np.array([0.15]))[0]
+    east, north, up = ecef_to_enu(here, site.origin_lla)[0]
+    bearing, quality = site.bearing(scene, "A", echo, elevation_deg=float(np.degrees(np.arctan2(up, np.hypot(east, north)))))
+    assert abs((bearing - np.degrees(np.arctan2(east, north)) + 180.0) % 360.0 - 180.0) < 6.0  # 1.8 rms over 21 seeds, but above 10 if the neighbour is not filtered out here
+    assert quality > 0.9
+
+
+@pytest.mark.parametrize("array", [None, ArrayGeometry.uca(4, 0.19)], ids=["antenna", "array"])
+def test_a_neighbour_on_the_next_channel_gives_no_echoes_and_masks_none(array):
+    ills = [Illuminator("A", "dvbt", (-30e3, 8e3), carrier_hz=546e6), Illuminator("B", "dvbt", (20e3, -25e3), carrier_hz=554e6)]
+    target = corner_reflector([(35.08, -100.10, 5000.0), (35.20, -99.9, 5000.0)], 180.0, 10.0)
+    site = PassiveRadarSite(EPOCH, ills, [target], array=array, clutter_count=2)
+    scene = site.scene(duration_s=0.05)
+    for ill in ills:
+        (echo,) = site.process(scene, ill.name)
+        delay, doppler = errors(site, scene, ill.name, [echo])
+        assert abs(delay[0]) < 0.25
+        assert abs(doppler[0]) < 5.0  # a quarter of a resolution cell: the neighbour's own sidelobes reach into this channel
 
 
 def test_clutter_seen_from_a_low_fast_aircraft_keeps_its_carrier_phase():
