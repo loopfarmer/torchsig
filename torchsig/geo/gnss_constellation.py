@@ -12,6 +12,11 @@ Provides:
   - Exact continuous-phase multi-band composite capture with dispersive `1/f^2` ionosphere,
     per-band receiver IFB, band-limited barrage jamming, DME/radar pulse injection, multipath,
     spoofing, Allan-deviation oscillator random walk, and dynamic RX velocity Doppler.
+
+The signals in ``PUBLISHED_CODE_SIGNALS`` carry the codes real satellites send
+(:mod:`torchsig.protocols.gnss.ranging_codes`). The others (L5S, B2b, B3I, G3, L2OC, E6, L6) use stand-in codes of the
+right length and rate: they put the right power in the right band, but no receiver should be tested on tracking them.
+There is no navigation data on any signal; ``torchsig.protocols.gnss`` has sources that carry it.
 """
 
 from __future__ import annotations
@@ -24,13 +29,13 @@ import numpy as np
 
 from torchsig.geo.channels.base import C_LIGHT_MPS, EndpointPose, SceneManifest
 from torchsig.geo.channels.geometric_rt import GeometricRTChannelProvider
+from torchsig.protocols.gnss import ranging_codes
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Sequence
 
 __all__ = [
     "GALILEO_E5B_SEC_I",
-    "GALILEO_E5B_SEC_Q",
     "GNSS_BAND_CARRIERS_HZ",
     "GPS_L5_NH10",
     "GPS_L5_NH20",
@@ -39,6 +44,7 @@ __all__ = [
     "N310_SAMPLE_RATE_PROFILES",
     "N321_LOWER_GNSS_CAPTURE_MODES",
     "N321_SAMPLE_RATE_PROFILES",
+    "PUBLISHED_CODE_SIGNALS",
     "GNSSChannelBCapture",
     "GNSSSnapshotEpoch",
     "LowerGNSSDwellSlice",
@@ -91,6 +97,9 @@ LOWER_GNSS_SIGNAL_SPECS: dict[str, dict[str, Any]] = {
     "l6": {"carrier_hz": 1_278_750_000.0, "chip_rate_hz": 5.115e6, "code_len": 10230, "code_period_s": 0.002, "constellation": "QZS", "modulation": "QPSK(5)-Kasami", "null_bw_hz": 10.23e6},
 }
 
+# Signals whose every component has its published code here. "b2_aceboc" is not one: its B2a half is real, B2b is not.
+PUBLISHED_CODE_SIGNALS: frozenset[str] = frozenset({"l5_e5a", "b2a", "e5b", "e5_altboc", "b2i", "l2c", "g2"})
+
 GNSS_BAND_CARRIERS_HZ: dict[str, float] = {
     "l5_e5a": 1_176_450_000.0,
     "e5b": 1_207_140_000.0,
@@ -125,7 +134,7 @@ N310_LOWER_GNSS_CAPTURE_MODES: dict[str, dict[str, Any]] = {
         "sample_rate_hz": 61_440_000.0,
         "signals_dwell_a": ("l5_e5a", "l5s", "e5_altboc", "b2_aceboc", "g3", "b2i"),
         "signals_dwell_b": ("l2c", "g2", "g2_cdma", "b3i", "e6", "l6"),
-        "coverage_count": "12/12 civil lower-GNSS signals",
+        "coverage_count": "All civil lower-GNSS signals",
     },
     "core_100mhz_1ch": {
         "hardware": "1x USRP N310 spare DB1 port (no LO hop, 100 MHz AD9371 IBW)",
@@ -139,7 +148,7 @@ N310_LOWER_GNSS_CAPTURE_MODES: dict[str, dict[str, Any]] = {
         "fc_hz": 1_225_000_000.0,
         "sample_rate_hz": 153_600_000.0,
         "signals": ("l5_e5a", "l5s", "e5_altboc", "b2_aceboc", "g3", "b2i", "l2c", "g2", "g2_cdma", "b3i", "e6", "l6"),
-        "coverage_count": "12/12 simultaneous continuous lower-GNSS signals",
+        "coverage_count": "All lower-GNSS signals, simultaneous and continuous",
     },
 }
 
@@ -200,7 +209,7 @@ N321_LOWER_GNSS_CAPTURE_MODES: dict[str, dict[str, Any]] = {
         "sample_rate_hz": 245_760_000.0,
         "signals": _ALL_12_LOWER_GNSS_SIGNALS,
         "guard_band_mhz_each_side": 32.0,
-        "coverage_count": "12/12 simultaneous continuous lower-GNSS signals",
+        "coverage_count": "All lower-GNSS signals, simultaneous and continuous",
     },
     "n321_245p76_gnss_plus_adsb": {
         "hardware": "1x USRP N321 (RX1 @ 1188 MHz captures 1090ES ADS-B + all 12 lower-RNSS signals simultaneously)",
@@ -208,16 +217,32 @@ N321_LOWER_GNSS_CAPTURE_MODES: dict[str, dict[str, Any]] = {
         "sample_rate_hz": 245_760_000.0,
         "signals": _ALL_12_LOWER_GNSS_SIGNALS,
         "bonus_anchor": "adsb_1090es",
-        "coverage_count": "12/12 lower-GNSS + 1090 MHz ADS-B anchor on 1 port",
+        "coverage_count": "All lower-GNSS + 1090 MHz ADS-B anchor on 1 port",
     },
     "n321_plus_n320_star_array": {
         "hardware": "1x N321 master (1:4 internal star LO OUT0..OUT3) + up to 3x N320 slaves (8-ch coherent 200 MHz array)",
         "fc_hz": 1_232_000_000.0,
         "sample_rate_hz": 245_760_000.0,
         "signals": _ALL_12_LOWER_GNSS_SIGNALS,
-        "coverage_count": "Up to 8x 200 MHz phase-coherent channels + continuous 12/12 GNSS timing master",
+        "coverage_count": "Up to 8x 200 MHz phase-coherent channels + continuous all-band GNSS timing master",
     },
 }
+
+
+_DEFAULT_SIGNALS: dict[str, tuple[str, ...]] = {
+    "GPS": ("l5_e5a", "l2c"),
+    "GAL": ("e5_altboc", "e6"),
+    "BDS": ("b2_aceboc", "b3i"),
+    "GLO": ("g3", "g2", "g2_cdma"),
+    "QZS": ("l5s", "l6"),
+}
+
+
+def _default_signals(constellation: str, prn_id: int) -> tuple[str, ...]:
+    """Lower-band signals of a satellite that lists none; BeiDou-2 (PRN 18 and below) sends B2I in place of B2a and B2b."""
+    if constellation == "BDS" and int(prn_id) <= 18:  # noqa: PLR2004 - BeiDou-2
+        return ("b2i", "b3i")
+    return _DEFAULT_SIGNALS.get(constellation, ())
 
 
 def _normalize_signal_band(signal_band: str) -> str:
@@ -240,14 +265,16 @@ def resolve_gnss_signal_carrier_hz(signal_band: str, fdma_channel_k: int = 0) ->
 GPS_L5_NH10: tuple[int, ...] = (1, 1, 1, 1, -1, -1, 1, -1, 1, -1)
 GPS_L5_NH20: tuple[int, ...] = (
     1, 1, 1, 1, 1, -1, 1, 1, -1, -1,
-    1, -1, 1, -1, -1, 1, -1, -1, -1, 1,
+    1, -1, 1, -1, 1, 1, -1, -1, -1, 1,
 )
 
-# Galileo E5b-I 4-bit secondary code & deterministic balanced 100-bit E5b-Q pilot secondary code
-GALILEO_E5B_SEC_I: tuple[int, ...] = (1, 1, -1, 1)
+# Galileo E5b-I secondary code CS4 ("1110", logic 1 is -1)
+GALILEO_E5B_SEC_I: tuple[int, ...] = (-1, -1, -1, 1)
+# BeiDou B2a data secondary code "00010"
+BEIDOU_B2A_DATA_SEC: tuple[int, ...] = (1, 1, 1, -1, 1)
 
 
-def _build_e5b_sec_q_100() -> tuple[int, ...]:
+def _build_stand_in_secondary_100() -> tuple[int, ...]:
     state = 0x5A3D9
     out: list[int] = []
     for _ in range(100):
@@ -257,7 +284,7 @@ def _build_e5b_sec_q_100() -> tuple[int, ...]:
     return tuple(out)
 
 
-GALILEO_E5B_SEC_Q: tuple[int, ...] = _build_e5b_sec_q_100()
+_STAND_IN_SEC_100: tuple[int, ...] = _build_stand_in_secondary_100()
 
 # Exact Ettus USRP N310 (2x AD9371 + XC7Z100) master clock & Channel-B GNSS rate profiles
 N310_SAMPLE_RATE_PROFILES: dict[str, dict[str, Any]] = {
@@ -437,56 +464,49 @@ def _lfsr_bits(length: int, taps: tuple[int, ...], seed_state: int) -> np.ndarra
     return out
 
 
-def _get_primary_prn(tag: str, prn_id: int) -> np.ndarray:
-    """Deterministic +/-1 stand-in codes of the right length and rate, not the published ones (except ``g2``).
+_PUBLISHED_CODES: dict[str, Callable[[int], np.ndarray]] = {
+    "l5_i": lambda prn: ranging_codes.gps_l5_code(prn, "I"),
+    "l5_q": lambda prn: ranging_codes.gps_l5_code(prn, "Q"),
+    "l2c_cm": lambda prn: ranging_codes.gps_l2c_code(prn, "CM"),
+    "l2c_cl": lambda prn: ranging_codes.gps_l2c_code(prn, "CL"),
+    "e5a_i": lambda prn: ranging_codes.galileo_e5_code(prn, "aI"),
+    "e5a_q": lambda prn: ranging_codes.galileo_e5_code(prn, "aQ"),
+    "e5b_i": lambda prn: ranging_codes.galileo_e5_code(prn, "bI"),
+    "e5b_q": lambda prn: ranging_codes.galileo_e5_code(prn, "bQ"),
+    "b2a_i": lambda prn: ranging_codes.beidou_b2a_code(prn, "D"),
+    "b2a_q": lambda prn: ranging_codes.beidou_b2a_code(prn, "P"),
+    "b2i": ranging_codes.beidou_b1i_code,
+    "g2": lambda _: ranging_codes.glonass_st_code(),
+}
 
-    Some repeat or correlate more than the real codes do (up to 0.6 for ``e6_b``/``e6_c``), and the secondary codes are
-    simplified too, so a real receiver cannot track them. The published codes are in ``torchsig.protocols.gnss``.
+
+def _get_primary_prn(tag: str, prn_id: int) -> np.ndarray:
+    """+/-1 primary code of one signal component: the published one, or a stand-in where this package has none.
+
+    The stand-ins (``l5s_*``, ``b2b_*``, ``b3i``, ``g3_*``, ``g2_cdma``, ``e6_*``, ``l6_*``) have the right length and rate
+    only. Some correlate more than the real codes do (up to 0.6 for ``e6_b``/``e6_c``).
     """
     key = (tag, int(prn_id))
     cached = _PRN_CACHE.get(key)
     if cached is not None:
         return cached
     pid = int(prn_id)
-    if tag == "l5_i":
-        xa = _lfsr_bits(10230, (13, 12, 10, 9), 0x1FFF)
-        xb = _lfsr_bits(10230, (13, 12, 8, 7, 6, 4, 3, 1), 0x1555 ^ (pid * 0x137))
-    elif tag == "l5_q":
-        xa = _lfsr_bits(10230, (13, 12, 10, 9), 0x1B3D)
-        xb = _lfsr_bits(10230, (13, 12, 8, 7, 6, 4, 3, 1), 0x0E93 ^ (pid * 0x1B5))
-    elif tag == "e5a_i":
-        xa = _lfsr_bits(10230, (14, 11, 6, 1), 0x3FFF)
-        xb = _lfsr_bits(10230, (14, 13, 8, 4, 2, 1), 0x2415 ^ (pid * 0x16B))
-    elif tag == "e5a_q":
-        xa = _lfsr_bits(10230, (14, 11, 6, 1), 0x2D7B)
-        xb = _lfsr_bits(10230, (14, 13, 8, 4, 2, 1), 0x19B3 ^ (pid * 0x1D3))
-    elif tag == "e5b_i":
-        xa = _lfsr_bits(10230, (14, 10, 5, 1), 0x3A5F)
-        xb = _lfsr_bits(10230, (14, 12, 9, 5, 3, 1), 0x3107 ^ (pid * 0x191))
-    elif tag == "e5b_q":
-        xa = _lfsr_bits(10230, (14, 10, 5, 1), 0x1F6D)
-        xb = _lfsr_bits(10230, (14, 12, 9, 5, 3, 1), 0x0E7D ^ (pid * 0x1F7))
-    elif tag == "l5s_i":
+    if tag in _PUBLISHED_CODES:
+        arr = _PUBLISHED_CODES[tag](pid).astype(np.float64)
+        _PRN_CACHE[key] = arr
+        return arr
+    if tag == "l5s_i":
         xa = _lfsr_bits(10230, (13, 12, 10, 9), 0x172B)
         xb = _lfsr_bits(10230, (13, 12, 8, 7, 6, 4, 3, 1), 0x12A7 ^ (pid * 0x15D))
     elif tag == "l5s_q":
         xa = _lfsr_bits(10230, (13, 12, 10, 9), 0x14E5)
         xb = _lfsr_bits(10230, (13, 12, 8, 7, 6, 4, 3, 1), 0x0C3B ^ (pid * 0x179))
-    elif tag == "b2a_i":
-        xa = _lfsr_bits(10230, (13, 11, 10, 1), 0x1C9F)
-        xb = _lfsr_bits(10230, (13, 12, 9, 6, 4, 1), 0x1653 ^ (pid * 0x12B))
-    elif tag == "b2a_q":
-        xa = _lfsr_bits(10230, (13, 11, 10, 1), 0x1375)
-        xb = _lfsr_bits(10230, (13, 12, 9, 6, 4, 1), 0x0F41 ^ (pid * 0x181))
     elif tag == "b2b_i":
         xa = _lfsr_bits(10230, (14, 12, 7, 1), 0x2F31)
         xb = _lfsr_bits(10230, (14, 11, 9, 5, 2, 1), 0x1E65 ^ (pid * 0x14F))
     elif tag == "b2b_q":
         xa = _lfsr_bits(10230, (14, 12, 7, 1), 0x25C7)
         xb = _lfsr_bits(10230, (14, 11, 9, 5, 2, 1), 0x1729 ^ (pid * 0x1A9))
-    elif tag == "b2i":
-        xa = _lfsr_bits(2046, (11, 10, 9, 8, 7, 1), 0x0555)
-        xb = _lfsr_bits(2046, (11, 9, 8, 5, 4, 3, 2, 1), 0x02AA ^ (pid * 0x5B))
     elif tag == "b3i":
         xa = _lfsr_bits(10230, (13, 4, 3, 1), 0x1A6B)
         xb = _lfsr_bits(10230, (13, 11, 8, 7, 5, 2, 1), 0x0D97 ^ (pid * 0x163))
@@ -496,17 +516,6 @@ def _get_primary_prn(tag: str, prn_id: int) -> np.ndarray:
     elif tag == "g3_q":
         xa = _lfsr_bits(10230, (14, 13, 10, 6, 1), 0x2745)
         xb = _lfsr_bits(10230, (14, 9, 7, 4, 1), 0x1C7B ^ (pid * 0x19B))
-    elif tag == "g2":
-        # Exact GLONASS L2OF 511-chip m-sequence: x^9 + x^5 + 1, initial all-ones
-        state = 0x1FF
-        out = np.empty(511, dtype=np.int8)
-        for i in range(511):
-            out[i] = (state >> 6) & 1  # stage 7 output (1-indexed)
-            fb = ((state >> 4) ^ (state >> 8)) & 1
-            state = ((state << 1) | fb) & 0x1FF
-        arr = (1.0 - 2.0 * out).astype(np.float64)
-        _PRN_CACHE[key] = arr
-        return arr
     elif tag == "g2_cdma":
         xa = _lfsr_bits(1023, (10, 7, 3, 1), 0x3AB)
         xb = _lfsr_bits(1023, (10, 8, 5, 2, 1), 0x255 ^ (pid * 0x3D))
@@ -522,18 +531,17 @@ def _get_primary_prn(tag: str, prn_id: int) -> np.ndarray:
     elif tag == "l6_e":
         xa = _lfsr_bits(10230, (13, 10, 7, 4, 1), 0x16B1)
         xb = _lfsr_bits(10230, (13, 12, 5, 3, 1), 0x0A8F ^ (pid * 0x1C1))
-    elif tag == "l2c_cm":
-        # 27-stage LFSR Gold-style 10,230-chip L2C CM code (unique per PRN)
-        xa = _lfsr_bits(10230, (27, 25, 22, 19, 17, 14, 9, 4, 1), 0x5A3D1B7 ^ (pid * 0x13579))
-        xb = np.zeros(10230, dtype=np.int8)
-    elif tag == "l2c_cl":
-        xa = _lfsr_bits(10230, (27, 26, 23, 21, 16, 11, 7, 3, 1), 0x3C7E2D9 ^ (pid * 0x2468B))
-        xb = np.zeros(10230, dtype=np.int8)
     else:
         raise ValueError(f"Unknown PRN tag {tag!r}")
     arr = (1.0 - 2.0 * (xa ^ xb)).astype(np.float64)
     _PRN_CACHE[key] = arr
     return arr
+
+
+def _overlay(secondary: Sequence[int] | np.ndarray, period_index: np.ndarray) -> np.ndarray:
+    """Secondary-code chip of each primary-code period."""
+    sec = np.asarray(secondary, dtype=np.float64)
+    return sec[period_index % sec.size]
 
 
 def _default_chip_rate(fs_hz: float, band: str) -> float:
@@ -564,11 +572,9 @@ def _eval_gnss_l5_at_times(
     sig_q = prn_q[c_idx]
     if include_secondary_code:
         ms_idx = np.floor_divide(total_chips, code_len)
-        nh10 = np.asarray(GPS_L5_NH10, dtype=np.float64)
-        nh20 = np.asarray(GPS_L5_NH20, dtype=np.float64)
-        sig_i = sig_i * nh10[ms_idx % 10]
-        sig_q = sig_q * nh20[ms_idx % 20]
-    return (sig_i + 1j * sig_q) / math.sqrt(2.0)
+        sig_i = sig_i * _overlay(GPS_L5_NH10, ms_idx)
+        sig_q = sig_q * _overlay(GPS_L5_NH20, ms_idx)
+    return (sig_i - 1j * sig_q) / math.sqrt(2.0)  # Q5 lags I5 by 90 deg (IS-GPS-705)
 
 
 def _eval_gnss_e5b_at_times(
@@ -587,10 +593,8 @@ def _eval_gnss_e5b_at_times(
     sig_q = prn_q[c_idx]
     if include_secondary_code:
         ms_idx = np.floor_divide(total_chips, code_len)
-        si = np.asarray(GALILEO_E5B_SEC_I, dtype=np.float64)
-        sq = np.asarray(GALILEO_E5B_SEC_Q, dtype=np.float64)
-        sig_i = sig_i * si[ms_idx % 4]
-        sig_q = sig_q * sq[ms_idx % 100]
+        sig_i = sig_i * _overlay(GALILEO_E5B_SEC_I, ms_idx)
+        sig_q = sig_q * _overlay(ranging_codes.galileo_e5_secondary(prn_id, "bQ"), ms_idx)
     return (sig_i + 1j * sig_q) / math.sqrt(2.0)
 
 
@@ -636,11 +640,10 @@ def _eval_gnss_e5_altboc_at_times(
     sb_q = e5b_q[c_idx]
     if include_secondary_code:
         ms_idx = np.floor_divide(total_chips, code_len)
-        nh20 = np.asarray(GPS_L5_NH20, dtype=np.float64)
-        sq100 = np.asarray(GALILEO_E5B_SEC_Q, dtype=np.float64)
-        # Apply pilot secondary codes on Q channels (data-free tracking pilots)
-        sa_q = sa_q * nh20[ms_idx % 20]
-        sb_q = sb_q * sq100[ms_idx % 100]
+        sa_i = sa_i * _overlay(ranging_codes.galileo_e5_secondary(prn_id, "aI"), ms_idx)
+        sa_q = sa_q * _overlay(ranging_codes.galileo_e5_secondary(prn_id, "aQ"), ms_idx)
+        sb_i = sb_i * _overlay(GALILEO_E5B_SEC_I, ms_idx)
+        sb_q = sb_q * _overlay(ranging_codes.galileo_e5_secondary(prn_id, "bQ"), ms_idx)
 
     return _altboc_constant_envelope(sa_i, sa_q, sb_i, sb_q, f_sub * t_code_s)
 
@@ -653,8 +656,8 @@ def _eval_gnss_qpsk_1ms_at_times(
     prn_id: int,
     chip_rate_hz: float,
     code_len: int,
-    sec_i: tuple[int, ...] | None = None,
-    sec_q: tuple[int, ...] | None = None,
+    sec_i: Sequence[int] | np.ndarray | None = None,
+    sec_q: Sequence[int] | np.ndarray | None = None,
 ) -> np.ndarray:
     pi_c = _get_primary_prn(tag_i, prn_id)
     pq_c = _get_primary_prn(tag_q, prn_id)
@@ -665,11 +668,9 @@ def _eval_gnss_qpsk_1ms_at_times(
     if sec_i is not None or sec_q is not None:
         ep_idx = np.floor_divide(total_chips, int(code_len))
         if sec_i is not None:
-            si_a = np.asarray(sec_i, dtype=np.float64)
-            sig_i = sig_i * si_a[ep_idx % si_a.size]
+            sig_i = sig_i * _overlay(sec_i, ep_idx)
         if sec_q is not None:
-            sq_a = np.asarray(sec_q, dtype=np.float64)
-            sig_q = sig_q * sq_a[ep_idx % sq_a.size]
+            sig_q = sig_q * _overlay(sec_q, ep_idx)
     return (sig_i + 1j * sig_q) / math.sqrt(2.0)
 
 
@@ -680,10 +681,14 @@ def _eval_gnss_bpsk_at_times(
     prn_id: int,
     chip_rate_hz: float,
     code_len: int,
+    sec: Sequence[int] | np.ndarray | None = None,
 ) -> np.ndarray:
     p_c = _get_primary_prn(tag, prn_id)
-    c_idx = np.floor(t_code_s * float(chip_rate_hz)).astype(np.int64) % int(code_len)
-    return p_c[c_idx].astype(np.complex128)
+    total_chips = np.floor(t_code_s * float(chip_rate_hz)).astype(np.int64)
+    sig = p_c[total_chips % int(code_len)]
+    if sec is not None:
+        sig = sig * _overlay(sec, np.floor_divide(total_chips, int(code_len)))
+    return sig.astype(np.complex128)
 
 
 def _eval_gnss_b2_aceboc_at_times(
@@ -693,6 +698,7 @@ def _eval_gnss_b2_aceboc_at_times(
     chip_rate_hz: float = 10.23e6,
     include_secondary_code: bool = True,
 ) -> np.ndarray:
+    """B2 with equal-power B2a (published codes) and B2b (stand-in codes)."""
     code_len = 10230
     rc = float(chip_rate_hz)
     f_sub = 1.5 * rc
@@ -706,10 +712,9 @@ def _eval_gnss_b2_aceboc_at_times(
     sb_i, sb_q = b2b_i[c_idx], b2b_q[c_idx]
     if include_secondary_code:
         ms_idx = np.floor_divide(total_chips, code_len)
-        nh20 = np.asarray(GPS_L5_NH20, dtype=np.float64)
-        sq100 = np.asarray(GALILEO_E5B_SEC_Q, dtype=np.float64)
-        sa_q = sa_q * nh20[ms_idx % 20]
-        sb_q = sb_q * sq100[ms_idx % 100]
+        sa_i = sa_i * _overlay(BEIDOU_B2A_DATA_SEC, ms_idx)
+        sa_q = sa_q * _overlay(ranging_codes.beidou_b2a_pilot_secondary(prn_id), ms_idx)
+        sb_q = sb_q * _overlay(_STAND_IN_SEC_100, ms_idx)
     # ACE-BOC with four equal-power components is the same waveform as AltBOC
     return _altboc_constant_envelope(sa_i, sa_q, sb_i, sb_q, f_sub * t_code_s)
 
@@ -720,13 +725,13 @@ def _eval_gnss_l2c_at_times(
     prn_id: int,
     chip_rate_hz: float = 1.023e6,
 ) -> np.ndarray:
-    """Evaluate GPS L2C 1.023 Mcps multiplexed CM (even slots, 20 ms) + CL (odd slots)."""
+    """Evaluate GPS L2C 1.023 Mcps multiplexed CM (even slots, 20 ms) + CL (odd slots, 1.5 s)."""
     cm = _get_primary_prn("l2c_cm", prn_id)
     cl = _get_primary_prn("l2c_cl", prn_id)
-    mux_idx = np.floor(t_code_s * float(chip_rate_hz)).astype(np.int64) % 20460
+    mux_idx = np.floor(t_code_s * float(chip_rate_hz)).astype(np.int64)
     half_idx = np.floor_divide(mux_idx, 2)
     is_cl = (mux_idx & 1) == 1
-    sig = np.where(is_cl, cl[half_idx], cm[half_idx])
+    sig = np.where(is_cl, cl[half_idx % cl.size], cm[half_idx % cm.size])
     return sig.astype(np.complex128)
 
 
@@ -758,15 +763,18 @@ def _eval_gnss_signal_at_times(
     if b == "b2a":
         return _eval_gnss_qpsk_1ms_at_times(
             t_code_s, tag_i="b2a_i", tag_q="b2a_q", prn_id=prn_id, chip_rate_hz=rc, code_len=10230,
-            sec_q=GPS_L5_NH20 if include_secondary_code else None,
+            sec_i=BEIDOU_B2A_DATA_SEC if include_secondary_code else None,
+            sec_q=ranging_codes.beidou_b2a_pilot_secondary(prn_id) if include_secondary_code else None,
         )
     if b == "b2b":
         return _eval_gnss_qpsk_1ms_at_times(
             t_code_s, tag_i="b2b_i", tag_q="b2b_q", prn_id=prn_id, chip_rate_hz=rc, code_len=10230,
-            sec_q=GALILEO_E5B_SEC_Q if include_secondary_code else None,
+            sec_q=_STAND_IN_SEC_100 if include_secondary_code else None,
         )
     if b == "b2i":
-        return _eval_gnss_bpsk_at_times(t_code_s, tag="b2i", prn_id=prn_id, chip_rate_hz=rc, code_len=2046)
+        # The D1 message of MEO/IGSO satellites carries NH20; GEO satellites (PRN 1-5, 59-63) send D2 without it
+        nh20 = GPS_L5_NH20 if include_secondary_code and 6 <= int(prn_id) <= 58 else None  # noqa: PLR2004
+        return _eval_gnss_bpsk_at_times(t_code_s, tag="b2i", prn_id=prn_id, chip_rate_hz=rc, code_len=2046, sec=nh20)
     if b == "b3i":
         return _eval_gnss_bpsk_at_times(t_code_s, tag="b3i", prn_id=prn_id, chip_rate_hz=rc, code_len=10230)
     if b == "g3":
@@ -783,7 +791,7 @@ def _eval_gnss_signal_at_times(
     if b == "e6":
         return _eval_gnss_qpsk_1ms_at_times(
             t_code_s, tag_i="e6_b", tag_q="e6_c", prn_id=prn_id, chip_rate_hz=rc, code_len=5115,
-            sec_q=GALILEO_E5B_SEC_Q if include_secondary_code else None,
+            sec_q=_STAND_IN_SEC_100 if include_secondary_code else None,
         )
     if b == "l6":
         return _eval_gnss_qpsk_1ms_at_times(
@@ -801,7 +809,7 @@ def generate_gnss_l5_waveform(
     chip_rate_hz: float | None = None,
     include_secondary_code: bool = True,
 ) -> tuple[np.ndarray, float]:
-    """Generate GPS L5 I5+jQ5 waveform with optional NH10/NH20 secondary codes."""
+    """Generate GPS L5 I5-jQ5 waveform (Q5 lags I5 by 90 degrees) with optional NH10/NH20 secondary codes."""
     rc = _default_chip_rate(fs_hz, "l5_e5a") if chip_rate_hz is None else float(chip_rate_hz)
     t = (np.arange(n_samples, dtype=np.float64) / float(fs_hz)) + float(start_epoch_ms) * 1e-3
     return _eval_gnss_l5_at_times(t, prn_id=prn_id, chip_rate_hz=rc, include_secondary_code=include_secondary_code), rc
@@ -996,8 +1004,8 @@ def build_gnss_sky_constellation(
         _add_group("G", "GPS", num_gps_l5, 26_560_000.0, 3_874.0, 55.0, 1, ("l5_e5a", "l2c"))
     if num_galileo_e5 > 0:
         _add_group("E", "GAL", num_galileo_e5, 29_600_000.0, 3_670.0, 56.0, 1, ("e5_altboc", "e6"))
-    if num_beidou > 0:
-        _add_group("C", "BDS", num_beidou, 27_906_000.0, 3_780.0, 55.0, 19, ("b2_aceboc", "b2i", "b3i"))
+    if num_beidou > 0:  # BeiDou-3 (PRN 19 up), which sends B2b at 1207.14 MHz where BeiDou-2 sends B2I
+        _add_group("C", "BDS", num_beidou, 27_906_000.0, 3_780.0, 55.0, 19, ("b2_aceboc", "b3i"))
     if num_glonass > 0:
         _add_group("R", "GLO", num_glonass, 25_508_000.0, 3_950.0, 64.8, 1, ("g3", "g2", "g2_cdma"), is_glo=True)
     if num_qzss > 0:
@@ -1016,7 +1024,10 @@ def build_lower_gnss_full_constellation(
     min_elev_deg: float = 14.0,
     seed: int = 42,
 ) -> tuple[SVEphemerisState, ...]:
-    """Build a 26-SV 5-constellation sky covering all 12 lower-RNSS signals (`1164–1300 MHz`)."""
+    """Build a 26-SV 5-constellation sky covering `1164–1300 MHz`.
+
+    Its BeiDou satellites are BeiDou-3 (PRN 19 and up), so none of them sends B2I.
+    """
     return build_gnss_sky_constellation(
         origin_lla=origin_lla,
         num_gps_l5=num_gps,
@@ -1129,6 +1140,8 @@ def simulate_gnss_channel_b_capture(
         active_svs = [sv for sv in sv_ephemeris if sv.constellation == "GAL"] or list(sv_ephemeris)
     elif band in ("b2a", "b2b", "b2i", "b2_aceboc", "b3i"):
         active_svs = [sv for sv in sv_ephemeris if sv.constellation == "BDS"] or list(sv_ephemeris)
+        if band == "b2i":  # BeiDou-3 satellites do not send it
+            active_svs = [sv for sv in active_svs if band in (sv.signals or _default_signals("BDS", sv.prn_id))]
     elif band in ("g3", "g2", "g2_cdma"):
         active_svs = [sv for sv in sv_ephemeris if sv.constellation == "GLO"] or list(sv_ephemeris)
     elif band in ("l5s", "l6"):
@@ -1667,13 +1680,6 @@ def simulate_lower_gnss_multiband_capture(
     allowed_filter = {_normalize_signal_band(s) for s in active_signals} if active_signals is not None else None
     mp_sv_set = {str(s) for s in (inject_multipath_sv_ids or ())}
 
-    const_default_sigs: dict[str, tuple[str, ...]] = {
-        "GPS": ("l5_e5a", "l2c"),
-        "GAL": ("e5_altboc", "e6"),
-        "BDS": ("b2_aceboc", "b2i", "b3i"),
-        "GLO": ("g3", "g2", "g2_cdma"),
-        "QZS": ("l5s", "l6"),
-    }
 
     rng_root = np.random.default_rng(int(seed) & 0xFFFFFFFF)
     n_ax = np.arange(n_samp, dtype=np.float64)
@@ -1753,7 +1759,7 @@ def simulate_lower_gnss_multiband_capture(
                 ifb_map = ifb_list[r_i]
 
                 for sv in sv_ephemeris:
-                    sv_sigs = tuple(_normalize_signal_band(s) for s in (sv.signals or const_default_sigs.get(sv.constellation, ())))
+                    sv_sigs = tuple(_normalize_signal_band(s) for s in (sv.signals or _default_signals(sv.constellation, sv.prn_id)))
                     p_sv = np.asarray(sv.pos_enu_m, dtype=np.float64) + np.asarray(sv.vel_enu_mps, dtype=np.float64) * t_dwell
                     v_sv = np.asarray(sv.vel_enu_mps, dtype=np.float64)
                     diff = p_sv - p_rx
@@ -1979,7 +1985,7 @@ def simulate_dual_antenna_cal_capture(
     *,
     fc_lo_hz: float = 1_188_000_000.0,
     sample_rate_hz: float = 245_760_000.0,
-    active_signals: Sequence[str] = ("l5_e5a", "e5_altboc", "b2_aceboc", "l2c", "b3i", "e6"),
+    active_signals: Sequence[str] = ("l5_e5a", "e5_altboc", "b2_aceboc", "l2c", "g2", "b3i", "e6"),
     snapshot_duration_s: float = 0.002,
     epoch_time_s: float = 0.0,
     boot_clock_offsets_s: Sequence[float] | None = None,
@@ -2013,13 +2019,6 @@ def simulate_dual_antenna_cal_capture(
     f_ppms = [0.0] * n_rx if freq_offsets_ppm is None else [float(v) for v in freq_offsets_ppm]
     d_ppbs = [0.0] * n_rx if drift_rate_ppb_per_s is None else [float(v) for v in drift_rate_ppb_per_s]
     d_sigs = tuple(_normalize_signal_band(s) for s in active_signals)
-    const_default_sigs: dict[str, tuple[str, ...]] = {
-        "GPS": ("l5_e5a", "l2c"),
-        "GAL": ("e5_altboc", "e6"),
-        "BDS": ("b2_aceboc", "b2i", "b3i"),
-        "GLO": ("g3", "g2", "g2_cdma"),
-        "QZS": ("l5s", "l6"),
-    }
 
     rng = np.random.default_rng(int(seed) & 0xFFFFFFFF)
     t_local_nom = np.arange(n_samp, dtype=np.float64) / fs
@@ -2099,7 +2098,7 @@ def simulate_dual_antenna_cal_capture(
         iq1 = (rng.standard_normal(n_samp) + 1j * rng.standard_normal(n_samp)) / math.sqrt(2.0)
 
         for sv in sv_ephemeris:
-            sv_sigs = tuple(_normalize_signal_band(s) for s in (sv.signals or const_default_sigs.get(sv.constellation, ())))
+            sv_sigs = tuple(_normalize_signal_band(s) for s in (sv.signals or _default_signals(sv.constellation, sv.prn_id)))
             p_sv = np.asarray(sv.pos_enu_m, dtype=np.float64) + np.asarray(sv.vel_enu_mps, dtype=np.float64) * t_ep
             v_sv = np.asarray(sv.vel_enu_mps, dtype=np.float64)
             diff0 = p_sv - p0

@@ -126,9 +126,10 @@ those of the simple built-in reference receivers with default options and seed 0
 - **Satellite downlinks.** No off-air recording was decoded: agreement rests on published tables, sync words and the source of open
   receivers. HRPT's channel-3 flag for NOAA-18/-19 follows the KLM guide, which at least one open receiver reads the other way.
   LRPT, HRIT and AHRPT roll-offs are the best available values, not confirmed ones.
-- **Older GNSS module.** `geo.gnss_constellation` keeps stand-in spreading and secondary codes, so only a receiver sharing those codes can
-  track it, and some of them repeat more than the real ones. Its satellites have correct orbital motion but invented positions. Use
-  `protocols.gnss` with `world` orbits for published codes and real constellations.
+- **Older GNSS module.** `geo.gnss_constellation` now sends the published primary and secondary codes on L5, L2C, E5a, E5b, B2a, B2I and
+  GLONASS G2 (`PUBLISHED_CODE_SIGNALS`). L5S, B2b, B3I, G3, GLONASS L2 CDMA, E6 and L6 still use stand-in codes: they put the right
+  power in the right band, but no receiver can track them. Its satellites have correct orbital motion but invented positions, and the
+  navigation data is random. Use `protocols.gnss` with `world` orbits for real constellations.
 - **Passive radar.** Three stations alone can give a confident wrong fix, and four-element arrays can give wrong bearings once the
   direct path has been removed. Low targets with nearly coplanar stations have height errors far beyond the stated covariance.
   Range walk is not compensated on burst stations (about 11 dB at 400 m/s path rate over 0.2 s).

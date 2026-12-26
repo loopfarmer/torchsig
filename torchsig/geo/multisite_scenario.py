@@ -484,10 +484,9 @@ def generate_gnss_l5_template(
     prn_id: int = 1,
     chip_rate_hz: float | None = None,
 ) -> tuple[np.ndarray, float]:
-    """Generate GPS L5 I5+jQ5 BPSK(10) primary codes (default 10.23 Mcps if Nyquist allows), without secondary codes.
+    """Generate GPS L5 I5-jQ5 BPSK(10) primary codes (default 10.23 Mcps if Nyquist allows), without secondary codes.
 
-    The codes come from :func:`torchsig.geo.gnss_constellation.generate_gnss_l5_waveform`: Gold-type sequences with the
-    correlation properties of L5, not the code phases that IS-GPS-705 assigns to each satellite.
+    The codes come from :func:`torchsig.geo.gnss_constellation.generate_gnss_l5_waveform` and are those of IS-GPS-705.
     """
     from torchsig.geo.gnss_constellation import generate_gnss_l5_waveform  # noqa: PLC0415 - that module imports this one
 
